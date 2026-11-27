@@ -7,4 +7,4 @@ echo   Dashboard: http://localhost:8766   (opens in a few seconds)
 echo   To stop: close this window.
 echo.
 start "" /min cmd /c "timeout /t 8 /nobreak >nul & start http://localhost:8766"
-claude --model sonnet "Wake up! Start your life loop."
+claude --model sonnet --settings claudebot_settings.json "Wake up! Start your life loop."
