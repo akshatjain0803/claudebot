@@ -8,3 +8,5 @@ local.properties
 *.jks
 *.keystore
 secret/
+laptop/robot_log/
+__pycache__/

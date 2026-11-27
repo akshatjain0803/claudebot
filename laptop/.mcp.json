@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "claudebot": {
+      "command": "python",
+      "args": ["brain_server.py"]
+    }
+  }
+}
