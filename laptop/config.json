@@ -3,5 +3,6 @@
   "ws_port": 8765,
   "port": "COM11",
   "baud": 9600,
-  "default_speed": 60
+  "default_speed": 60,
+  "dashboard_port": 8766
 }

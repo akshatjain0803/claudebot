@@ -27,6 +27,9 @@ class BodyController(private val activity: ComponentActivity) {
         val wifi: Boolean = false,
         val bt: Boolean = false,
         val caption: String = "",
+        val hearing: String = "",
+        val waiting: Boolean = false,
+        val lastReplyMs: Long = 0,
     )
 
     val state = MutableStateFlow(UiState())
@@ -45,6 +48,11 @@ class BodyController(private val activity: ComponentActivity) {
     private lateinit var bt: BtLink
     private lateinit var brain: BrainLink
     private lateinit var camera: CameraSnap
+    private lateinit var discovery: Discovery
+
+    // latency tracking: heard -> first reply from the brain
+    private var heardAt = 0L
+    private var waitJob: Job? = null
 
     private var started = false
     private var lastEventAt = System.currentTimeMillis()
@@ -57,7 +65,8 @@ class BodyController(private val activity: ComponentActivity) {
 
         voice = Voice(
             activity,
-            onHeard = { text, lang -> onHeard(text, lang) },
+            onHeard = { text, lang, earMs -> onHeard(text, lang, earMs) },
+            onPartial = { p -> state.update { it.copy(hearing = p) } },
             onUserStoppedTalking = { onUserStoppedTalking() },
             onSpokenDone = {
                 state.update { it.copy(speaking = false) }
@@ -86,11 +95,13 @@ class BodyController(private val activity: ComponentActivity) {
             },
         )
         camera = CameraSnap(activity)
+        discovery = Discovery(activity) { url -> onBrainFound(url) }
 
         voice.init()
         bt.start()
         brain.start()
         camera.bind()
+        discovery.start()
 
         scope.launch { instinctLoop() }
         scope.launch {
@@ -107,12 +118,13 @@ class BodyController(private val activity: ComponentActivity) {
         lastEventAt = System.currentTimeMillis()
         when (m.optString("type")) {
             "say" -> {
+                replyArrived()
                 m.optString("emotion").takeIf { it.isNotBlank() }?.let { setEmotion(it) }
                 val text = m.optString("text")
                 state.update { it.copy(speaking = true, caption = text) }
                 voice.speak(text, m.optString("lang").ifBlank { null })
             }
-            "face" -> setEmotion(m.optString("emotion", "neutral"))
+            "face" -> { replyArrived(); setEmotion(m.optString("emotion", "neutral")) }
             "robot" -> {
                 val cmd = m.optString("cmd")
                 if (!bt.send(cmd)) {
@@ -147,22 +159,51 @@ class BodyController(private val activity: ComponentActivity) {
 
     // ---------------- instincts (instant, no Claude needed) ----------------
 
-    private fun onHeard(text: String, lang: String) {
+    private fun onHeard(text: String, lang: String, earMs: Long) {
         lastEventAt = System.currentTimeMillis()
+        state.update { it.copy(hearing = text) }
         if (brain.connected) {
-            send(JSONObject().put("type", "heard").put("text", text).put("lang", lang))
+            heardAt = System.currentTimeMillis()
+            send(JSONObject().put("type", "heard").put("text", text).put("lang", lang)
+                .put("ear_ms", earMs).put("engine", voice.engine))
+            waitForReply()
         } else {
             setEmotion("confused")
             voice.speak("Hmm, I can't reach my brain right now.", "en-IN")
         }
     }
 
-    private fun onUserStoppedTalking() {
-        // Instant reaction while Claude thinks: perk up + little chirp.
-        lastEventAt = System.currentTimeMillis()
-        if (state.value.emotion == "sleepy") setEmotion("surprised")
-        tempEmotion("thinking", 2500)
-        voice.chirp("ack")
+    /** Keep a "thinking" face while Claude is working, with a small "hmm" if it takes long. */
+    private fun waitForReply() {
+        waitJob?.cancel()
+        tempJob?.cancel()
+        state.update { it.copy(emotion = "thinking", waiting = true) }
+        waitJob = scope.launch {
+            delay(1800)
+            if (state.value.waiting) voice.chirp("hmm")
+            delay(8000)
+            if (state.value.waiting) {
+                state.update { it.copy(waiting = false, emotion = baseEmotion) }
+            }
+        }
+    }
+
+    private fun replyArrived() {
+        if (!state.value.waiting) return
+        waitJob?.cancel()
+        val ms = if (heardAt > 0) System.currentTimeMillis() - heardAt else 0
+        state.update { it.copy(waiting = false, emotion = baseEmotion, lastReplyMs = ms, hearing = "") }
+        send(JSONObject().put("type", "latency").put("reply_ms", ms))
+    }
+
+    private fun onBrainFound(url: String) {
+        // Adopt the broadcast address if we're not connected (new Wi-Fi / hotspot / laptop IP changed).
+        activity.runOnUiThread {
+            if (!brain.connected && url != serverUrl) {
+                serverUrl = url
+                brain.reconnectNow()
+            }
+        }
     }
 
     fun onTouched() {
@@ -210,6 +251,7 @@ class BodyController(private val activity: ComponentActivity) {
         send(
             JSONObject().put("type", "status")
                 .put("bt", bt.connected)
+                .put("ears", if (::voice.isInitialized) voice.engine else "?")
                 .put("version", BuildConfig.VERSION_CODE)
         )
     }
@@ -246,6 +288,7 @@ class BodyController(private val activity: ComponentActivity) {
     fun shutdown() {
         if (!started) return
         voice.shutdown()
+        discovery.stop()
         bt.stop()
         brain.stop()
         scope.cancel()

@@ -10,11 +10,15 @@ because it owns port 8765.
 
 import asyncio
 import base64
+import collections
 import json
 import socket
 import sys
+import threading
 import time
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -33,7 +37,9 @@ LOGS.mkdir(exist_ok=True)
 cfg = load_config()
 TRANSPORT = cfg.get("transport", "phone")      # "phone" (Wi-Fi via phone) or "bluetooth" (laptop COM port)
 WS_PORT = int(cfg.get("ws_port", 8765))
-WAIT_FOR = ("OK", "ERR", "STOP", "DIST", "SCAN", "STATUS")
+DASH_PORT = int(cfg.get("dashboard_port", 8766))
+DISCOVERY_PORT = 8767
+WAIT_FOR = ("OK", "ERR", "STOP", "DIST", "SCAN", "STATUS", "SENS")
 EMOTIONS = ["neutral", "happy", "excited", "curious", "thinking", "love",
             "sleepy", "sad", "confused", "surprised", "angry"]
 
@@ -71,13 +77,31 @@ class Hub:
         self.photo_waiters: dict[str, asyncio.Future] = {}
         self.serial = RobotLink(cfg["port"], cfg.get("baud", 9600)) if TRANSPORT == "bluetooth" else None
         self.ws_ok = False
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.feed = collections.deque(maxlen=80)      # what the dashboard shows
+        self.latency = collections.deque(maxlen=30)   # seconds from "heard" to first reply
+        self.heard_at = 0.0
+        self.last_sensors = ""
+        self.started = time.time()
+        self.brain_polling_since = 0.0                # when Claude last called wait_for_event
 
     def init_async(self):
         self.events = asyncio.Queue()
         self.cmd_lock = asyncio.Lock()
+        self.loop = asyncio.get_running_loop()
+
+    def note(self, kind: str, text: str):
+        self.feed.append({"t": time.strftime("%H:%M:%S"), "kind": kind, "text": text})
+
+    def replied(self):
+        if self.heard_at:
+            self.latency.append(round(time.time() - self.heard_at, 2))
+            self.heard_at = 0.0
 
     async def event(self, e: dict):
         e["time"] = time.strftime("%H:%M:%S")
+        if e.get("type") not in ("heard", "typed"):
+            self.note("event", e.get("type", "?") + (" " + e["line"] if e.get("line") else ""))
         await self.events.put(e)
 
     async def handler(self, ws):
@@ -95,8 +119,12 @@ class Hub:
                     await self.event({"type": "phone_connected", "app_version": msg.get("version")})
                 elif t == "status":
                     self.phone_info.update(msg)
+                elif t == "latency":
+                    self.note("timing", f"phone: reply came {msg.get('reply_ms', 0) / 1000:.1f}s after you spoke")
                 elif t == "robot":
                     line = msg.get("line", "")
+                    if line.startswith("SENS"):
+                        self.last_sensors = line
                     if self.pending is not None:
                         await self.pending.put(line)
                     elif not line.startswith(("OK", "DONE")):
@@ -107,11 +135,15 @@ class Hub:
                         fut.set_result(msg)
                 elif t == "heard":
                     diary("heard", msg.get("text", ""))
+                    self.heard_at = time.time()
+                    self.note("heard", f"{msg.get('text', '')}   (ears {msg.get('ear_ms', '?')} ms, {msg.get('engine', '')})")
                     await self.event(msg)
                 elif t in ("touch", "idle"):
                     await self.event(msg)
                 elif t == "typed":           # from talk.py on the laptop
                     diary("typed", msg.get("text", ""))
+                    self.heard_at = time.time()
+                    self.note("typed", msg.get("text", ""))
                     await self.event(msg)
         except Exception:
             pass
@@ -191,10 +223,147 @@ async def lifespan(_server):
             hub.ws_ok = True
             log(f"Wi-Fi hub listening on ws://{lan_ip()}:{WS_PORT}")
             (LOGS / "address.txt").write_text(f"ws://{lan_ip()}:{WS_PORT}\n", encoding="utf-8")
+            start_discovery()
+            start_dashboard()
             yield {}
     except OSError as e:
         log(f"could not open port {WS_PORT} ({e}) - is another brain_server already running?")
         yield {}
+
+
+# ---------------------------------------------------------------- auto-discovery (phone finds laptop)
+
+def start_discovery():
+    def run():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        while True:
+            ip = lan_ip()
+            msg = f"CLAUDEBOT ws://{ip}:{WS_PORT}".encode()
+            parts = ip.split(".")
+            targets = {"255.255.255.255"}
+            if len(parts) == 4:
+                targets.add(".".join(parts[:3] + ["255"]))
+            for t in targets:
+                try:
+                    s.sendto(msg, (t, DISCOVERY_PORT))
+                except OSError:
+                    pass
+            time.sleep(2)
+    threading.Thread(target=run, daemon=True, name="discovery").start()
+
+
+# ---------------------------------------------------------------- dashboard (http://localhost:8766)
+
+def _run(coro, timeout=10):
+    """Run a coroutine on the brain's event loop from the dashboard thread."""
+    return asyncio.run_coroutine_threadsafe(coro, hub.loop).result(timeout)
+
+
+def dashboard_state() -> dict:
+    lat = list(hub.latency)
+    return {
+        "brain_address": f"ws://{lan_ip()}:{WS_PORT}",
+        "phone": hub.phone is not None,
+        "phone_info": hub.phone_info,
+        "claude_listening": hub.brain_polling_since > 0,
+        "uptime_s": int(time.time() - hub.started),
+        "latency": lat,
+        "latency_avg": round(sum(lat) / len(lat), 2) if lat else None,
+        "sensors": hub.last_sensors,
+        "feed": list(hub.feed)[-60:],
+        "memory": sorted(p.name for p in MEM.iterdir() if p.is_file()),
+        "has_photo": (LOGS / "last_look.jpg").exists(),
+    }
+
+
+async def dashboard_action(a: dict) -> str:
+    kind = a.get("kind")
+    if kind == "talk":                      # goes to Claude, like speaking to the robot
+        text = (a.get("text") or "").strip()
+        if not text:
+            return "empty"
+        diary("typed", text)
+        hub.heard_at = time.time()
+        hub.note("typed", text)
+        await hub.event({"type": "typed", "text": text})
+        return "sent to Claude"
+    if kind == "say":                       # speak directly, no Claude
+        ok = await hub.to_phone({"type": "say", "text": a.get("text", ""), "emotion": a.get("emotion") or None})
+        hub.note("said", "(dashboard) " + a.get("text", ""))
+        return "ok" if ok else "phone not connected"
+    if kind == "face":
+        return "ok" if await hub.to_phone({"type": "face", "emotion": a.get("emotion", "happy")}) else "phone not connected"
+    if kind == "drive":
+        code = {"forward": "F", "backward": "B", "left": "L", "right": "R"}.get(a.get("dir", ""))
+        if not code:
+            return "bad direction"
+        ms = max(100, min(int(a.get("ms", 400)), 2000))
+        return "\n".join(await hub.robot(f"{code}{ms}", finish=("DONE",), timeout=ms / 1000 + 3))
+    if kind == "raw":                       # any firmware command: S, P, K, ?, H90, V60 ...
+        cmd = (a.get("cmd") or "").strip()[:20]
+        return "\n".join(await hub.robot(cmd, timeout=4)) if cmd else "empty"
+    if kind == "look":
+        data, err = await hub.photo()
+        return "ok" if data else f"failed: {err}"
+    if kind == "listen":
+        ok = await hub.to_phone({"type": "listen", "enabled": bool(a.get("enabled", True)), "lang": a.get("lang", "en-IN")})
+        return "ok" if ok else "phone not connected"
+    return "unknown action"
+
+
+class DashHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body: bytes, ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path in ("/", "/index.html"):
+            f = HERE / "dashboard.html"
+            self._send(200, f.read_bytes() if f.exists() else b"dashboard.html missing", "text/html; charset=utf-8")
+        elif u.path == "/api/state":
+            self._send(200, json.dumps(dashboard_state(), ensure_ascii=False).encode())
+        elif u.path == "/api/photo":
+            p = LOGS / "last_look.jpg"
+            self._send(200, p.read_bytes(), "image/jpeg") if p.exists() else self._send(404, b"{}")
+        elif u.path == "/api/memory":
+            name = parse_qs(u.query).get("name", [""])[0]
+            p = _mem_path(name)
+            self._send(200, p.read_bytes() if p.exists() else b"(empty)", "text/plain; charset=utf-8")
+        elif u.path == "/api/diary":
+            p = LOGS / f"diary_{time.strftime('%Y-%m-%d')}.md"
+            text = p.read_text(encoding="utf-8")[-6000:] if p.exists() else "(nothing yet today)"
+            self._send(200, text.encode(), "text/plain; charset=utf-8")
+        else:
+            self._send(404, b"{}")
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/api/action":
+            return self._send(404, b"{}")
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            a = json.loads(self.rfile.read(n) or b"{}")
+            result = _run(dashboard_action(a), timeout=12)
+        except Exception as e:
+            result = f"error: {e}"
+        self._send(200, json.dumps({"result": result}, ensure_ascii=False).encode())
+
+
+def start_dashboard():
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", DASH_PORT), DashHandler)
+    except OSError as e:
+        log(f"dashboard port {DASH_PORT} busy ({e})")
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True, name="dashboard").start()
+    log(f"dashboard on http://localhost:{DASH_PORT}  (from phone: http://{lan_ip()}:{DASH_PORT})")
 
 
 mcp = FastMCP(
@@ -221,6 +390,7 @@ async def wait_for_event(timeout_seconds: int = 240) -> str:
     Returns {"events": []} if nothing happened before the timeout - just call it again.
     """
     timeout = max(5, min(int(timeout_seconds), 600))
+    hub.brain_polling_since = time.time()
     events = []
     try:
         events.append(await asyncio.wait_for(hub.events.get(), timeout))
@@ -228,6 +398,7 @@ async def wait_for_event(timeout_seconds: int = 240) -> str:
             events.append(hub.events.get_nowait())
     except asyncio.TimeoutError:
         pass
+    hub.brain_polling_since = 0.0
     return json.dumps({"events": events, "phone_connected": hub.phone is not None}, ensure_ascii=False)
 
 
@@ -250,6 +421,8 @@ async def say(text: str, emotion: str | None = None, lang: str | None = None) ->
     lang: 'en-IN' (English/Hinglish, default) or 'hi-IN' (Hindi; write the text in Devanagari).
     Returns immediately; the robot keeps listening again after it finishes speaking.
     """
+    hub.replied()
+    hub.note("said", text)
     msg = {"type": "say", "text": text}
     if emotion:
         msg["emotion"] = emotion
@@ -265,6 +438,7 @@ async def face(emotion: str) -> str:
     """Change the robot's facial expression: neutral, happy, excited, curious, thinking, love, sleepy, sad, confused, surprised, angry."""
     if emotion not in EMOTIONS:
         return f"unknown emotion; use one of {EMOTIONS}"
+    hub.replied()
     return "ok" if await hub.to_phone({"type": "face", "emotion": emotion}) else "phone not connected"
 
 
@@ -360,6 +534,27 @@ async def scan() -> str:
 async def distance_sensor(on: bool = True) -> str:
     """Switch the ultrasonic sensor on/off (only when it is wired in)."""
     return "\n".join(await hub.robot("U1" if on else "U0"))
+
+
+@mcp.tool()
+async def sensors() -> str:
+    """
+    Read all body sensors at once: 'SENS irL irR floorL floorR dist'.
+    floorL/floorR = 1 means that front corner sees the floor (0 = edge / lifted). dist in cm (-1 = nothing in range).
+    """
+    return "\n".join(await hub.robot("P"))
+
+
+@mcp.tool()
+async def learn_floor() -> str:
+    """Teach the edge sensors what 'floor' looks like. Only call while the robot is standing on the floor."""
+    return "\n".join(await hub.robot("K"))
+
+
+@mcp.tool()
+async def edge_guard(on: bool = True) -> str:
+    """Edge guard (default on): forward moves stop and back off when a front corner loses the floor."""
+    return "\n".join(await hub.robot("G1" if on else "G0"))
 
 
 @mcp.tool()

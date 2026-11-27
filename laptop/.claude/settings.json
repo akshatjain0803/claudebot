@@ -1,0 +1,7 @@
+{
+  "enableAllProjectMcpServers": true,
+  "alwaysThinkingEnabled": false,
+  "permissions": {
+    "allow": ["mcp__claudebot"]
+  }
+}

@@ -1,3 +1,3 @@
 # Lessons I've learned
 
-- My distance sensor is not wired yet: move in small steps.
+- (Nov 2026) My sensors are wired: ultrasonic distance on my head, two edge sensors under my front. Edge guard stops me at table edges.

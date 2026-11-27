@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClaudeBot · Dashboard</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#262a35; --text:#e8e9ee; --dim:#8b90a0;
+    --accent:#ffb454; --good:#5fd38d; --bad:#ff6b6b; --blue:#6cb6ff; --pink:#ff8fc7;
+    --r:14px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:14px;padding:16px 22px;border-bottom:1px solid var(--line)}
+  .logo{width:38px;height:38px;border-radius:12px;background:#000;display:grid;place-items:center;gap:0}
+  .logo i{display:inline-block;width:8px;height:14px;background:var(--blue);border-radius:5px;margin:0 3px;animation:blink 5s infinite}
+  @keyframes blink{0%,94%,100%{transform:scaleY(1)}96%{transform:scaleY(.1)}}
+  h1{font-size:18px;margin:0;font-weight:650;letter-spacing:.2px}
+  header .addr{color:var(--dim);font-size:12px;margin-left:auto;font-family:ui-monospace,Consolas,monospace}
+  main{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;padding:16px 22px;max-width:1400px;margin:0 auto}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px}
+  .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);margin:0 0 10px;font-weight:600}
+  .span3{grid-column:span 3}.span4{grid-column:span 4}.span5{grid-column:span 5}.span6{grid-column:span 6}.span7{grid-column:span 7}.span8{grid-column:span 8}.span12{grid-column:span 12}
+  @media(max-width:1000px){main>*{grid-column:span 12!important}}
+  .stats{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
+  @media(max-width:1000px){.stats{grid-template-columns:repeat(2,1fr)}}
+  .stat{background:#12151b;border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+  .stat .k{color:var(--dim);font-size:11px}
+  .stat .v{font-size:18px;font-weight:650;margin-top:2px;display:flex;align-items:center;gap:8px}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--bad);box-shadow:0 0 0 3px #ff6b6b22}
+  .dot.on{background:var(--good);box-shadow:0 0 0 3px #5fd38d22}
+  #feed{height:380px;overflow:auto;display:flex;flex-direction:column;gap:6px;padding-right:4px}
+  .msg{max-width:85%;padding:7px 11px;border-radius:12px;font-size:13.5px}
+  .msg small{display:block;color:var(--dim);font-size:10.5px;margin-bottom:1px}
+  .heard,.typed{align-self:flex-end;background:#20324a;border-bottom-right-radius:4px}
+  .said{align-self:flex-start;background:#3a2b17;border-bottom-left-radius:4px}
+  .event,.timing{align-self:center;background:transparent;color:var(--dim);font-size:12px;padding:2px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  input[type=text],select{background:#0f1218;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:9px 11px;font:inherit;flex:1;min-width:0}
+  button{background:#232836;border:1px solid #303648;color:var(--text);border-radius:10px;padding:8px 12px;font:inherit;cursor:pointer;transition:.12s}
+  button:hover{border-color:var(--accent)}
+  button:active{transform:scale(.97)}
+  button.primary{background:var(--accent);color:#1a1205;border-color:var(--accent);font-weight:600}
+  button.stop{background:var(--bad);border-color:var(--bad);color:#200;font-weight:700}
+  .pad{display:grid;grid-template-columns:repeat(3,64px);grid-template-rows:repeat(3,52px);gap:6px;justify-content:center;margin:6px 0 10px}
+  .pad button{font-size:20px;padding:0}
+  .faces{display:flex;flex-wrap:wrap;gap:6px}
+  .faces button{padding:6px 10px;font-size:12.5px}
+  #photo{width:100%;border-radius:10px;background:#000;aspect-ratio:4/3;object-fit:cover;display:block;margin-top:8px}
+  pre{white-space:pre-wrap;background:#0f1218;border:1px solid var(--line);border-radius:10px;padding:10px;max-height:260px;overflow:auto;margin:8px 0 0;font:12px/1.5 ui-monospace,Consolas,monospace;color:#cfd3dd}
+  .bars{display:flex;align-items:flex-end;gap:3px;height:46px;margin-top:6px}
+  .bars div{flex:1;border-radius:3px 3px 0 0;background:var(--good);min-height:3px}
+  .bars div.mid{background:var(--accent)}.bars div.slow{background:var(--bad)}
+  .sens{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+  .sens .stat .v{font-size:16px}
+  #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#2a2f3d;border:1px solid var(--line);padding:8px 14px;border-radius:10px;opacity:0;transition:.2s;pointer-events:none;max-width:80vw;white-space:pre-wrap;font-size:12.5px}
+  #toast.show{opacity:1}
+  .hint{color:var(--dim);font-size:12px;margin-top:6px}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><i></i><i></i></div>
+  <h1>ClaudeBot</h1>
+  <span id="mood" class="hint"></span>
+  <span class="addr" id="addr">connecting…</span>
+</header>
+
+<main>
+  <section class="card span12">
+    <div class="stats">
+      <div class="stat"><div class="k">Brain (Claude)</div><div class="v"><span class="dot" id="dClaude"></span><span id="sClaude">—</span></div></div>
+      <div class="stat"><div class="k">Phone (face · voice)</div><div class="v"><span class="dot" id="dPhone"></span><span id="sPhone">—</span></div></div>
+      <div class="stat"><div class="k">Body (Bluetooth)</div><div class="v"><span class="dot" id="dBt"></span><span id="sBt">—</span></div></div>
+      <div class="stat"><div class="k">Ears</div><div class="v" id="sEars">—</div></div>
+      <div class="stat"><div class="k">Avg reply time</div><div class="v" id="sLat">—</div></div>
+      <div class="stat"><div class="k">App · uptime</div><div class="v" id="sApp">—</div></div>
+    </div>
+  </section>
+
+  <section class="card span7">
+    <h2>Conversation</h2>
+    <div id="feed"></div>
+    <div class="row" style="margin-top:10px">
+      <input type="text" id="talk" placeholder="Talk to ClaudeBot (goes to Claude, like speaking)…">
+      <button class="primary" onclick="talk()">Send</button>
+      <button onclick="sayDirect()" title="Speak this text directly, without Claude">Say it</button>
+    </div>
+  </section>
+
+  <section class="card span5">
+    <h2>Reply speed (last 30)</h2>
+    <div class="bars" id="bars"></div>
+    <div class="hint">Green &lt; 3 s · amber 3–5 s · red &gt; 5 s. Measured from when you stop talking to the first reply.</div>
+
+    <h2 style="margin-top:18px">Drive</h2>
+    <div class="pad">
+      <span></span><button onclick="drive('forward')">▲</button><span></span>
+      <button onclick="drive('left')">◀</button><button class="stop" onclick="raw('S')">■</button><button onclick="drive('right')">▶</button>
+      <span></span><button onclick="drive('backward')">▼</button><span></span>
+    </div>
+    <div class="row">
+      <span class="hint" style="margin:0">Step</span>
+      <select id="ms" style="flex:0 0 auto"><option>200</option><option selected>400</option><option>800</option><option>1500</option></select>
+      <span class="hint" style="margin:0">Speed</span>
+      <select id="speed" onchange="raw('V'+this.value)" style="flex:0 0 auto"><option>40</option><option>50</option><option selected>60</option><option>75</option><option>90</option></select>
+      <button onclick="raw('H150')">Head ◀</button><button onclick="raw('H90')">Head ●</button><button onclick="raw('H30')">Head ▶</button>
+    </div>
+  </section>
+
+  <section class="card span4">
+    <h2>Sensors</h2>
+    <div class="row">
+      <button onclick="raw('P')">Read now</button>
+      <button onclick="if(confirm('Robot is standing on the floor?')) raw('K')">Learn floor</button>
+      <button onclick="raw('?')">Status</button>
+    </div>
+    <div class="sens">
+      <div class="stat"><div class="k">Distance</div><div class="v" id="sDist">—</div></div>
+      <div class="stat"><div class="k">Left edge</div><div class="v" id="sL">—</div></div>
+      <div class="stat"><div class="k">Right edge</div><div class="v" id="sR">—</div></div>
+    </div>
+    <h2 style="margin-top:16px">Face</h2>
+    <div class="faces" id="faces"></div>
+  </section>
+
+  <section class="card span4">
+    <h2>Eyes</h2>
+    <div class="row"><button onclick="look()">📷 Look now</button><span class="hint" style="margin:0">Last photo Claude saw</span></div>
+    <img id="photo" alt="">
+  </section>
+
+  <section class="card span4">
+    <h2>Memory</h2>
+    <div class="row"><select id="memSel" onchange="loadMem()"></select><button onclick="loadDiary()">Today's diary</button></div>
+    <pre id="mem">Pick a memory file…</pre>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const EMO = ["happy","excited","curious","love","sleepy","sad","confused","surprised","angry","thinking","neutral"];
+$("faces").innerHTML = EMO.map(e => `<button onclick="act({kind:'face',emotion:'${e}'})">${e}</button>`).join("");
+
+function toast(t){ const el=$("toast"); el.textContent=t; el.classList.add("show"); clearTimeout(el._t); el._t=setTimeout(()=>el.classList.remove("show"),2600); }
+async function act(a){
+  try{ const r = await fetch("/api/action",{method:"POST",body:JSON.stringify(a)}); const j = await r.json(); toast(j.result); parseSens(j.result); return j.result; }
+  catch(e){ toast("brain not running"); }
+}
+const raw = cmd => act({kind:"raw",cmd});
+const drive = dir => act({kind:"drive",dir,ms:+$("ms").value});
+function talk(){ const t=$("talk").value.trim(); if(!t) return; $("talk").value=""; act({kind:"talk",text:t}); }
+function sayDirect(){ const t=$("talk").value.trim(); if(!t) return; $("talk").value=""; act({kind:"say",text:t}); }
+$("talk").addEventListener("keydown", e => { if(e.key==="Enter") talk(); });
+async function look(){ toast("looking…"); await act({kind:"look"}); $("photo").src="/api/photo?"+Date.now(); }
+async function loadMem(){ const n=$("memSel").value; if(!n) return; $("mem").textContent = await (await fetch("/api/memory?name="+encodeURIComponent(n))).text(); }
+async function loadDiary(){ $("mem").textContent = await (await fetch("/api/diary")).text(); }
+
+function parseSens(line){
+  if(!line || !line.includes("SENS")) return;
+  const g = k => (line.match(new RegExp(k+"=(-?\\d+)"))||[])[1];
+  const d = g("dist"); $("sDist").textContent = d==null ? "—" : (d<0 ? "clear" : d+" cm");
+  const fl = g("floorL"), fr = g("floorR");
+  $("sL").textContent = fl==null ? "—" : (fl==="1" ? "floor ✓" : "EDGE ⚠");
+  $("sR").textContent = fr==null ? "—" : (fr==="1" ? "floor ✓" : "EDGE ⚠");
+}
+
+let lastFeed = "";
+function dot(id,on){ $(id).classList.toggle("on",!!on); }
+async function poll(){
+  try{
+    const s = await (await fetch("/api/state")).json();
+    $("addr").textContent = s.brain_address;
+    dot("dClaude", s.claude_listening); $("sClaude").textContent = s.claude_listening ? "listening" : "busy / thinking";
+    dot("dPhone", s.phone); $("sPhone").textContent = s.phone ? "online" : "offline";
+    const bt = s.phone_info && s.phone_info.bt; dot("dBt", bt); $("sBt").textContent = bt ? "connected" : "offline";
+    $("sEars").textContent = (s.phone_info && s.phone_info.ears) || "—";
+    $("sLat").textContent = s.latency_avg==null ? "—" : s.latency_avg.toFixed(1)+" s";
+    const up = s.uptime_s, v = s.phone_info && s.phone_info.version;
+    $("sApp").textContent = (v ? "v"+v : "—") + " · " + (up>3600 ? Math.floor(up/3600)+"h" : Math.floor(up/60)+"m");
+    $("bars").innerHTML = s.latency.map(x => `<div class="${x>5?'slow':x>3?'mid':''}" style="height:${Math.min(100,x/8*100)}%" title="${x}s"></div>`).join("");
+    parseSens(s.sensors);
+    const key = JSON.stringify(s.feed);
+    if(key !== lastFeed){
+      lastFeed = key;
+      const f = $("feed"); const atBottom = f.scrollHeight - f.scrollTop - f.clientHeight < 40;
+      f.innerHTML = s.feed.map(m => `<div class="msg ${m.kind}"><small>${m.t} · ${m.kind==="said"?"ClaudeBot":m.kind==="heard"?"heard":m.kind==="typed"?"you (typed)":m.kind}</small>${m.text.replace(/</g,"&lt;")}</div>`).join("");
+      if(atBottom) f.scrollTop = f.scrollHeight;
+      const said = s.feed.filter(m=>m.kind==="said").pop(); $("mood").textContent = said ? "“"+said.text.slice(0,60)+"”" : "";
+    }
+    const sel = $("memSel");
+    if(sel.options.length !== s.memory.length+1) sel.innerHTML = `<option value="">memory file…</option>` + s.memory.map(n=>`<option>${n}</option>`).join("");
+    if(s.has_photo && !$("photo").src) $("photo").src = "/api/photo?"+Date.now();
+  }catch(e){
+    $("addr").textContent = "brain not running — double-click ClaudeBot on the desktop";
+    ["dClaude","dPhone","dBt"].forEach(i=>dot(i,false));
+  }
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>

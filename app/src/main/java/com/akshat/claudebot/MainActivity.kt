@@ -96,6 +96,19 @@ fun App(body: BodyController, openUrl: (String) -> Unit) {
     ) {
         RobotFace(state.emotion, state.speaking, Modifier.fillMaxSize())
 
+        if (!state.speaking && state.hearing.isNotBlank()) {
+            Text(
+                "\u201C${state.hearing}\u201D",
+                color = Color(0x8866CCFF),
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 48.dp, vertical = 24.dp),
+            )
+        }
+
         if (state.speaking && state.caption.isNotBlank()) {
             Text(
                 state.caption,
@@ -110,7 +123,7 @@ fun App(body: BodyController, openUrl: (String) -> Unit) {
         }
 
         Text(
-            "brain ${if (state.wifi) "●" else "○"}   body ${if (state.bt) "●" else "○"}   ear ${if (state.listening) "●" else "○"}   v${BuildConfig.VERSION_CODE}",
+            "brain ${if (state.wifi) "●" else "○"}   body ${if (state.bt) "●" else "○"}   ear ${if (state.listening) "●" else "○"}${if (state.lastReplyMs > 0) "   ${"%.1f".format(state.lastReplyMs / 1000.0)}s" else ""}   v${BuildConfig.VERSION_CODE}",
             color = Color(0x66FFFFFF),
             fontSize = 11.sp,
             modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),
@@ -147,7 +160,7 @@ fun SettingsDialog(body: BodyController, onClose: () -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(server, { server = it }, label = { Text("Laptop brain address") }, singleLine = true)
-                Text("Example: ws://192.168.1.5:8765", fontSize = 11.sp)
+                Text("Found automatically when the brain is running on the same Wi-Fi.", fontSize = 11.sp)
                 OutlinedTextField(robot, { robot = it }, label = { Text("Robot Bluetooth name") }, singleLine = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = { body.testVoice() }) { Text("Test voice") }
