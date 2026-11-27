@@ -149,6 +149,9 @@ class Hub:
                     self.heard_at = time.time()
                     self.note("heard", f"{msg.get('text', '')}   (ears {msg.get('ear_ms', '?')} ms, {msg.get('engine', '')})")
                     await self.event(msg)
+                elif t == "mic":
+                    self.phone_info["mic"] = msg.get("enabled")
+                    await self.event({"type": "mic", "enabled": msg.get("enabled")})
                 elif t in ("touch", "idle"):
                     await self.event(msg)
                 elif t == "typed":           # from talk.py on the laptop
@@ -325,6 +328,9 @@ async def dashboard_action(a: dict) -> str:
             hub.frame = None
         ok = await hub.to_phone({"type": "live", "enabled": hub.live_wanted, "fps": int(a.get("fps", 4))})
         return ("live camera " + ("on" if hub.live_wanted else "off")) if ok else "phone not connected"
+    if kind == "mic":
+        ok = await hub.to_phone({"type": "mic", "enabled": bool(a.get("enabled", True))})
+        return ("mic " + ("on" if a.get("enabled", True) else "off")) if ok else "phone not connected"
     if kind == "listen":
         ok = await hub.to_phone({"type": "listen", "enabled": bool(a.get("enabled", True)), "lang": a.get("lang", "en-IN")})
         return "ok" if ok else "phone not connected"

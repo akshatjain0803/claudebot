@@ -10,6 +10,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -122,8 +127,23 @@ fun App(body: BodyController, openUrl: (String) -> Unit) {
             )
         }
 
+        // Mic on/off button (bottom-right). Muted = robot stops listening until you tap again.
+        Box(
+            Modifier
+                .align(Alignment.BottomEnd)
+                .padding(14.dp)
+                .size(54.dp)
+                .clip(CircleShape)
+                .background(if (state.micOn) Color(0x2233CC77) else Color(0x55FF4444))
+                .border(1.5.dp, if (state.micOn) Color(0x8833CC77) else Color(0xCCFF5555), CircleShape)
+                .clickable { body.toggleMic() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(if (state.micOn) "\uD83C\uDFA4" else "\uD83D\uDD07", fontSize = 22.sp)
+        }
+
         Text(
-            "brain ${if (state.wifi) "●" else "○"}   body ${if (state.bt) "●" else "○"}   ear ${if (state.listening) "●" else "○"}${if (state.lastReplyMs > 0) "   ${"%.1f".format(state.lastReplyMs / 1000.0)}s" else ""}   v${BuildConfig.VERSION_CODE}",
+            "brain ${if (state.wifi) "●" else "○"}   body ${if (state.bt) "●" else "○"}   ear ${if (!state.micOn) "muted" else if (state.listening) "●" else "○"}${if (state.lastReplyMs > 0) "   ${"%.1f".format(state.lastReplyMs / 1000.0)}s" else ""}   v${BuildConfig.VERSION_CODE}",
             color = Color(0x66FFFFFF),
             fontSize = 11.sp,
             modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),

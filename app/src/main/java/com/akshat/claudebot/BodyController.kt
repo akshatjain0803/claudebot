@@ -30,6 +30,7 @@ class BodyController(private val activity: ComponentActivity) {
         val hearing: String = "",
         val waiting: Boolean = false,
         val lastReplyMs: Long = 0,
+        val micOn: Boolean = true,
     )
 
     val state = MutableStateFlow(UiState())
@@ -39,6 +40,9 @@ class BodyController(private val activity: ComponentActivity) {
     var serverUrl: String
         get() = prefs.getString("server", "ws://192.168.1.10:8765") ?: ""
         set(v) = prefs.edit().putString("server", v.trim()).apply()
+    var micOn: Boolean
+        get() = prefs.getBoolean("mic", true)
+        set(v) = prefs.edit().putBoolean("mic", v).apply()
     var robotName: String
         get() = prefs.getString("robot", "HC-05") ?: "HC-05"
         set(v) = prefs.edit().putString("robot", v.trim()).apply()
@@ -97,6 +101,8 @@ class BodyController(private val activity: ComponentActivity) {
         camera = CameraSnap(activity)
         discovery = Discovery(activity) { url -> onBrainFound(url) }
 
+        voice.listenEnabled = micOn
+        state.update { it.copy(micOn = micOn) }
         voice.init()
         bt.start()
         brain.start()
@@ -146,10 +152,12 @@ class BodyController(private val activity: ComponentActivity) {
                     }
                 } else camera.stopLive()
             }
-            "listen" -> voice.setListening(
-                m.optBoolean("enabled", true),
-                m.optString("lang").ifBlank { null },
-            )
+            "listen" -> {
+                // The mic button on the face wins: if the user muted the robot, Claude can only change the language.
+                val want = m.optBoolean("enabled", true) && micOn
+                voice.setListening(want, m.optString("lang").ifBlank { null })
+            }
+            "mic" -> setMic(m.optBoolean("enabled", true))
             "voice" -> {
                 voice.pitch = m.optDouble("pitch", voice.pitch.toDouble()).toFloat()
                 voice.rate = m.optDouble("rate", voice.rate.toDouble()).toFloat()
@@ -222,6 +230,18 @@ class BodyController(private val activity: ComponentActivity) {
         }
     }
 
+    /** Mic button on the face (and dashboard): stop / start listening. */
+    fun setMic(on: Boolean) {
+        micOn = on
+        state.update { it.copy(micOn = on, hearing = "") }
+        if (::voice.isInitialized) voice.setListening(on)
+        if (::voice.isInitialized) voice.chirp(if (on) "happy" else "beep")
+        send(JSONObject().put("type", "mic").put("enabled", on))
+        sendStatus()
+    }
+
+    fun toggleMic() = setMic(!micOn)
+
     fun onTouched() {
         lastEventAt = System.currentTimeMillis()
         send(JSONObject().put("type", "touch"))
@@ -269,6 +289,7 @@ class BodyController(private val activity: ComponentActivity) {
                 .put("bt", bt.connected)
                 .put("ears", if (::voice.isInitialized) voice.engine else "?")
                 .put("live", if (::camera.isInitialized) camera.live else false)
+                .put("mic", micOn)
                 .put("version", BuildConfig.VERSION_CODE)
         )
     }

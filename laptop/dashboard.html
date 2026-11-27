@@ -73,7 +73,7 @@
       <div class="stat"><div class="k">Brain (Claude)</div><div class="v"><span class="dot" id="dClaude"></span><span id="sClaude">—</span></div></div>
       <div class="stat"><div class="k">Phone (face · voice)</div><div class="v"><span class="dot" id="dPhone"></span><span id="sPhone">—</span></div></div>
       <div class="stat"><div class="k">Body (Bluetooth)</div><div class="v"><span class="dot" id="dBt"></span><span id="sBt">—</span></div></div>
-      <div class="stat"><div class="k">Ears</div><div class="v" id="sEars">—</div></div>
+      <div class="stat"><div class="k">Ears <button id="micBtn" style="padding:1px 8px;font-size:11px;margin-left:6px" onclick="toggleMic()">mute</button></div><div class="v" id="sEars">—</div></div>
       <div class="stat"><div class="k">Avg reply time</div><div class="v" id="sLat">—</div></div>
       <div class="stat"><div class="k">App · uptime</div><div class="v" id="sApp">—</div></div>
     </div>
@@ -192,7 +192,8 @@ function parseSens(line){
   $("sR").textContent = fr==null ? "—" : (fr==="1" ? "floor ✓" : "EDGE ⚠");
 }
 
-let lastFeed = "";
+let lastFeed = "", micOn = true;
+async function toggleMic(){ const r = await act({kind:"mic", enabled: !micOn}); }
 function dot(id,on){ $(id).classList.toggle("on",!!on); }
 async function poll(){
   try{
@@ -201,7 +202,9 @@ async function poll(){
     dot("dClaude", s.claude_listening); $("sClaude").textContent = s.claude_listening ? "listening" : "busy / thinking";
     dot("dPhone", s.phone); $("sPhone").textContent = s.phone ? "online" : "offline";
     const bt = s.phone_info && s.phone_info.bt; dot("dBt", bt); $("sBt").textContent = bt ? "connected" : "offline";
-    $("sEars").textContent = (s.phone_info && s.phone_info.ears) || "—";
+    micOn = !(s.phone_info && s.phone_info.mic === false);
+    $("sEars").textContent = micOn ? ((s.phone_info && s.phone_info.ears) || "—") : "muted 🔇";
+    $("micBtn").textContent = micOn ? "mute" : "unmute";
     $("sLat").textContent = s.latency_avg==null ? "—" : s.latency_avg.toFixed(1)+" s";
     const up = s.uptime_s, v = s.phone_info && s.phone_info.version;
     $("sApp").textContent = (v ? "v"+v : "—") + " · " + (up>3600 ? Math.floor(up/3600)+"h" : Math.floor(up/60)+"m");
