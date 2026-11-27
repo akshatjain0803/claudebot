@@ -37,7 +37,19 @@ jobs:
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/claudebot.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-        run: gradle :app:assembleRelease -PversionCode=${{ github.run_number }} --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease -PversionCode=${{ github.run_number }} --no-daemon 2>&1 | tee build.log
+
+      - name: Publish build log if the build failed
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-log-${{ github.run_number }}
+          name: Build log ${{ github.run_number }} (failed)
+          prerelease: true
+          make_latest: false
+          files: build.log
 
       - name: Rename APK
         run: cp app/build/outputs/apk/release/app-release.apk ClaudeBot-v${{ github.run_number }}.apk
