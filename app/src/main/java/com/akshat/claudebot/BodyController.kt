@@ -1,0 +1,253 @@
+package com.akshat.claudebot
+
+import android.content.Context
+import androidx.activity.ComponentActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+/**
+ * Glue between the face, voice, camera, robot (Bluetooth) and brain (Wi-Fi).
+ * Also runs the fast "instinct" layer: instant reactions, petting, getting sleepy.
+ */
+class BodyController(private val activity: ComponentActivity) {
+
+    data class UiState(
+        val emotion: String = "happy",
+        val speaking: Boolean = false,
+        val listening: Boolean = false,
+        val wifi: Boolean = false,
+        val bt: Boolean = false,
+        val caption: String = "",
+    )
+
+    val state = MutableStateFlow(UiState())
+    val update = MutableStateFlow<Updater.Info?>(null)
+
+    private val prefs = activity.getSharedPreferences("claudebot", Context.MODE_PRIVATE)
+    var serverUrl: String
+        get() = prefs.getString("server", "ws://192.168.1.10:8765") ?: ""
+        set(v) = prefs.edit().putString("server", v.trim()).apply()
+    var robotName: String
+        get() = prefs.getString("robot", "HC-05") ?: "HC-05"
+        set(v) = prefs.edit().putString("robot", v.trim()).apply()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var voice: Voice
+    private lateinit var bt: BtLink
+    private lateinit var brain: BrainLink
+    private lateinit var camera: CameraSnap
+
+    private var started = false
+    private var lastEventAt = System.currentTimeMillis()
+    private var baseEmotion = "happy"
+    private var tempJob: Job? = null
+
+    fun start() {
+        if (started) return
+        started = true
+
+        voice = Voice(
+            activity,
+            onHeard = { text, lang -> onHeard(text, lang) },
+            onUserStoppedTalking = { onUserStoppedTalking() },
+            onSpokenDone = {
+                state.update { it.copy(speaking = false) }
+                send(JSONObject().put("type", "spoken"))
+            },
+            onListeningChanged = { l -> state.update { it.copy(listening = l) } },
+        )
+        bt = BtLink(
+            activity,
+            deviceName = { robotName },
+            onLine = { line -> send(JSONObject().put("type", "robot").put("line", line)) },
+            onConnected = { c ->
+                state.update { it.copy(bt = c) }
+                sendStatus()
+            },
+        )
+        brain = BrainLink(
+            url = { serverUrl },
+            onMessage = { msg -> scope.launch { onBrainMessage(msg) } },
+            onConnected = { c ->
+                state.update { it.copy(wifi = c) }
+                if (c) {
+                    send(JSONObject().put("type", "hello").put("version", BuildConfig.VERSION_CODE))
+                    sendStatus()
+                }
+            },
+        )
+        camera = CameraSnap(activity)
+
+        voice.init()
+        bt.start()
+        brain.start()
+        camera.bind()
+
+        scope.launch { instinctLoop() }
+        scope.launch {
+            while (true) {
+                checkUpdate()
+                delay(6 * 60 * 60 * 1000L)
+            }
+        }
+    }
+
+    // ---------------- messages from the brain (laptop / Claude) ----------------
+
+    private fun onBrainMessage(m: JSONObject) {
+        lastEventAt = System.currentTimeMillis()
+        when (m.optString("type")) {
+            "say" -> {
+                m.optString("emotion").takeIf { it.isNotBlank() }?.let { setEmotion(it) }
+                val text = m.optString("text")
+                state.update { it.copy(speaking = true, caption = text) }
+                voice.speak(text, m.optString("lang").ifBlank { null })
+            }
+            "face" -> setEmotion(m.optString("emotion", "neutral"))
+            "robot" -> {
+                val cmd = m.optString("cmd")
+                if (!bt.send(cmd)) {
+                    send(JSONObject().put("type", "robot").put("line", "ERR phone is not connected to the robot (Bluetooth)"))
+                }
+            }
+            "photo" -> {
+                val id = m.optString("id")
+                camera.take { b64, err ->
+                    val o = JSONObject().put("type", "photo").put("id", id)
+                    if (b64 != null) o.put("jpeg", b64) else o.put("error", err)
+                    send(o)
+                }
+            }
+            "listen" -> voice.setListening(
+                m.optBoolean("enabled", true),
+                m.optString("lang").ifBlank { null },
+            )
+            "voice" -> {
+                voice.pitch = m.optDouble("pitch", voice.pitch.toDouble()).toFloat()
+                voice.rate = m.optDouble("rate", voice.rate.toDouble()).toFloat()
+            }
+            "stop_speaking" -> {
+                voice.stopSpeaking()
+                state.update { it.copy(speaking = false) }
+            }
+            "chirp" -> voice.chirp(m.optString("kind", "ack"))
+            "ping" -> send(JSONObject().put("type", "pong"))
+            "status" -> sendStatus()
+        }
+    }
+
+    // ---------------- instincts (instant, no Claude needed) ----------------
+
+    private fun onHeard(text: String, lang: String) {
+        lastEventAt = System.currentTimeMillis()
+        if (brain.connected) {
+            send(JSONObject().put("type", "heard").put("text", text).put("lang", lang))
+        } else {
+            setEmotion("confused")
+            voice.speak("Hmm, I can't reach my brain right now.", "en-IN")
+        }
+    }
+
+    private fun onUserStoppedTalking() {
+        // Instant reaction while Claude thinks: perk up + little chirp.
+        lastEventAt = System.currentTimeMillis()
+        if (state.value.emotion == "sleepy") setEmotion("surprised")
+        tempEmotion("thinking", 2500)
+        voice.chirp("ack")
+    }
+
+    fun onTouched() {
+        lastEventAt = System.currentTimeMillis()
+        send(JSONObject().put("type", "touch"))
+        voice.chirp("happy")
+        tempEmotion("love", 2500)
+    }
+
+    private suspend fun instinctLoop() {
+        while (true) {
+            delay(5000)
+            val idle = System.currentTimeMillis() - lastEventAt
+            val s = state.value
+            if (idle > 120_000 && s.emotion != "sleepy" && !s.speaking) {
+                setEmotion("sleepy")
+                send(JSONObject().put("type", "idle").put("seconds", idle / 1000))
+            }
+        }
+    }
+
+    // ---------------- helpers ----------------
+
+    fun setEmotion(e: String) {
+        tempJob?.cancel()
+        baseEmotion = e
+        state.update { it.copy(emotion = e) }
+    }
+
+    private fun tempEmotion(e: String, ms: Long) {
+        tempJob?.cancel()
+        state.update { it.copy(emotion = e) }
+        tempJob = scope.launch {
+            delay(ms)
+            state.update { it.copy(emotion = baseEmotion) }
+        }
+    }
+
+    private fun send(o: JSONObject) {
+        if (::brain.isInitialized) brain.send(o)
+    }
+
+    private fun sendStatus() {
+        if (!::bt.isInitialized) return
+        send(
+            JSONObject().put("type", "status")
+                .put("bt", bt.connected)
+                .put("version", BuildConfig.VERSION_CODE)
+        )
+    }
+
+    fun saveSettings(server: String, robot: String) {
+        serverUrl = server
+        robotName = robot
+        if (::brain.isInitialized) brain.reconnectNow()
+    }
+
+    fun testVoice() {
+        if (::voice.isInitialized) {
+            state.update { it.copy(speaking = true, caption = "Hi! I'm ClaudeBot!") }
+            voice.speak("Hi! I'm ClaudeBot! Nice to meet you!", "en-IN")
+        }
+    }
+
+    fun checkUpdateNow() {
+        scope.launch { checkUpdate() }
+    }
+
+    private suspend fun checkUpdate() {
+        val client = if (::brain.isInitialized) brain.client else return
+        val info = withContext(Dispatchers.IO) {
+            Updater.check(client, BuildConfig.UPDATE_REPO, BuildConfig.VERSION_CODE)
+        }
+        if (info != null) update.value = info
+    }
+
+    fun dismissUpdate() {
+        update.value = null
+    }
+
+    fun shutdown() {
+        if (!started) return
+        voice.shutdown()
+        bt.stop()
+        brain.stop()
+        scope.cancel()
+    }
+}

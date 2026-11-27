@@ -1,0 +1,5 @@
+{
+  "port": "COM11",
+  "baud": 9600,
+  "default_speed": 60
+}
