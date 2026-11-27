@@ -139,6 +139,13 @@ class BodyController(private val activity: ComponentActivity) {
                     send(o)
                 }
             }
+            "live" -> {
+                if (m.optBoolean("enabled", false)) {
+                    camera.startLive(m.optInt("fps", 4)) { b64 ->
+                        send(JSONObject().put("type", "frame").put("jpeg", b64))
+                    }
+                } else camera.stopLive()
+            }
             "listen" -> voice.setListening(
                 m.optBoolean("enabled", true),
                 m.optString("lang").ifBlank { null },
@@ -261,6 +268,7 @@ class BodyController(private val activity: ComponentActivity) {
             JSONObject().put("type", "status")
                 .put("bt", bt.connected)
                 .put("ears", if (::voice.isInitialized) voice.engine else "?")
+                .put("live", if (::camera.isInitialized) camera.live else false)
                 .put("version", BuildConfig.VERSION_CODE)
         )
     }

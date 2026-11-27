@@ -127,7 +127,11 @@
 
   <section class="card span4">
     <h2>Eyes</h2>
-    <div class="row"><button onclick="look()">📷 Look now</button><span class="hint" style="margin:0">Last photo Claude saw</span></div>
+    <div class="row">
+      <button id="liveBtn" class="primary" onclick="toggleLive()">● Live camera: off</button>
+      <button onclick="look()">📷 Snapshot</button>
+      <span class="hint" style="margin:0" id="camHint">Last photo Claude saw</span>
+    </div>
     <img id="photo" alt="">
   </section>
 
@@ -154,7 +158,28 @@ const drive = dir => act({kind:"drive",dir,ms:+$("ms").value});
 function talk(){ const t=$("talk").value.trim(); if(!t) return; $("talk").value=""; act({kind:"talk",text:t}); }
 function sayDirect(){ const t=$("talk").value.trim(); if(!t) return; $("talk").value=""; act({kind:"say",text:t}); }
 $("talk").addEventListener("keydown", e => { if(e.key==="Enter") talk(); });
-async function look(){ toast("looking…"); await act({kind:"look"}); $("photo").src="/api/photo?"+Date.now(); }
+async function look(){ toast("looking…"); await act({kind:"look"}); if(!liveOn) $("photo").src="/api/photo?"+Date.now(); }
+
+// ---- live camera: phone streams ~4 frames/s, we show the newest one
+let liveOn = false, liveBusy = false;
+function setLiveUi(on){
+  liveOn = on;
+  $("liveBtn").textContent = on ? "■ Live camera: ON" : "● Live camera: off";
+  $("liveBtn").className = on ? "stop" : "primary";
+  $("camHint").textContent = on ? "live from the robot's eyes" : "Last photo Claude saw";
+}
+async function toggleLive(){ const r = await act({kind:"live", enabled: !liveOn}); if(r && !r.startsWith("phone")) setLiveUi(!liveOn); }
+function liveLoop(){
+  if(liveOn && !liveBusy){
+    liveBusy = true;
+    const img = new Image();
+    img.onload = () => { $("photo").src = img.src; liveBusy = false; };
+    img.onerror = () => { liveBusy = false; };
+    img.src = "/api/live.jpg?" + Date.now();
+  }
+  setTimeout(liveLoop, 200);
+}
+liveLoop();
 async function loadMem(){ const n=$("memSel").value; if(!n) return; $("mem").textContent = await (await fetch("/api/memory?name="+encodeURIComponent(n))).text(); }
 async function loadDiary(){ $("mem").textContent = await (await fetch("/api/diary")).text(); }
 
@@ -192,7 +217,9 @@ async function poll(){
     }
     const sel = $("memSel");
     if(sel.options.length !== s.memory.length+1) sel.innerHTML = `<option value="">memory file…</option>` + s.memory.map(n=>`<option>${n}</option>`).join("");
-    if(s.has_photo && !$("photo").src) $("photo").src = "/api/photo?"+Date.now();
+    if(s.live !== liveOn) setLiveUi(s.live);
+    if(liveOn) $("camHint").textContent = s.frame_age==null ? "waiting for the phone…" : (s.frame_age > 3 ? "no frames — is the app open?" : "live from the robot's eyes");
+    if(!liveOn && s.has_photo && !$("photo").src) $("photo").src = "/api/photo?"+Date.now();
   }catch(e){
     $("addr").textContent = "brain not running — double-click ClaudeBot on the desktop";
     ["dClaude","dPhone","dBt"].forEach(i=>dot(i,false));

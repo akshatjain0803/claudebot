@@ -1,5 +1,5 @@
 // =====================================================================
-//  ClaudeBot firmware v2.1  -  body, reflexes and senses
+//  ClaudeBot firmware v2.2  -  body, reflexes and senses
 //  Board: Arduino Uno + Roinco L293D motor shield + HC-05 + SG90 servo
 //
 //  Wiring:
@@ -51,6 +51,8 @@ char moveCmd = 'S';
 unsigned long lastDistCheck = 0;
 String usbBuf = "", btBuf = "";
 
+int edgeHits = 0, obstacleHits = 0;
+unsigned long lastEdgeCheck = 0;
 bool lifted = false;
 unsigned long liftChangeAt = 0;
 
@@ -77,6 +79,16 @@ int readDistance() {
 }
 bool floorL() { return digitalRead(IR_L) == floorLevelL; }
 bool floorR() { return digitalRead(IR_R) == floorLevelR; }
+// edge must be seen 3 times in a row (filters motor noise / shiny spots)
+String steadyEdge() {
+  String e = edgeSide();
+  for (int i = 0; i < 2 && e.length(); i++) { delay(5); if (edgeSide() != e) return ""; }
+  return e;
+}
+String edgeInfo(const String &e) {
+  return e + " (irL=" + String(digitalRead(IR_L)) + " irR=" + String(digitalRead(IR_R)) + ")";
+}
+bool realObstacle(int d) { return d >= 2 && d < STOP_CM; }   // 0-1 cm = bogus echo
 String edgeSide() {
   bool l = !floorL(), r = !floorR();
   if (l && r) return "LR";
@@ -97,9 +109,10 @@ void startMove(char k, int ms) {
     case 'R': l = 1;  r = -1; break;
   }
   if (k == 'F') {
-    if (edgeGuard) { String e = edgeSide(); if (e.length()) { stopAll(); reply("STOP edge " + e); return; } }
+    if (edgeGuard) { String e = steadyEdge(); if (e.length()) { stopAll(); reply("STOP edge " + edgeInfo(e)); return; } }
     int d = readDistance();
-    if (d > 0 && d < STOP_CM) { stopAll(); reply("STOP obstacle " + String(d) + "cm"); return; }
+    if (realObstacle(d)) { delay(30); int d2 = readDistance(); if (realObstacle(d2)) { stopAll(); reply("STOP obstacle " + String(d2) + "cm"); return; } }
+    edgeHits = 0; obstacleHits = 0;
   }
   curL = l; curR = r; moveCmd = k;
   moveStart = millis(); moveEnd = moveStart + ms; moving = true;
@@ -112,9 +125,11 @@ void updateMotion() {
   if ((long)(now - moveEnd) >= 0) { stopAll(); reply("DONE"); return; }
 
   // edge check every loop: falling off a table is fast
-  if (moveCmd == 'F' && edgeGuard) {
+  if (moveCmd == 'F' && edgeGuard && now - lastEdgeCheck >= 8) {
+    lastEdgeCheck = now;
     String e = edgeSide();
-    if (e.length()) { stopAll(); setMotors(-1, -1, targetDuty()); delay(120); stopAll(); reply("STOP edge " + e); return; }
+    edgeHits = e.length() ? edgeHits + 1 : 0;
+    if (edgeHits >= 3) { stopAll(); setMotors(-1, -1, targetDuty()); delay(120); stopAll(); edgeHits = 0; reply("STOP edge " + edgeInfo(e)); return; }
   }
 
   unsigned long t = now - moveStart;
@@ -125,7 +140,8 @@ void updateMotion() {
   if (moveCmd == 'F' && now - lastDistCheck > 60) {
     lastDistCheck = now;
     int d = readDistance();
-    if (d > 0 && d < STOP_CM) { stopAll(); reply("STOP obstacle " + String(d) + "cm"); }
+    obstacleHits = realObstacle(d) ? obstacleHits + 1 : 0;
+    if (obstacleHits >= 2) { stopAll(); obstacleHits = 0; reply("STOP obstacle " + String(d) + "cm"); }
   }
 }
 
@@ -178,7 +194,7 @@ void handle(String c) {
             " dist=" + String(readDistance()));
       break;
     case '?':
-      reply(String("STATUS v2.1 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) +
+      reply(String("STATUS v2.2 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) +
             " dist=" + String(readDistance()) + " edge=" + (edgeSide().length() ? edgeSide() : "none") +
             " guard=" + (edgeGuard ? "1" : "0"));
       break;
@@ -205,7 +221,7 @@ void setup() {
   head.write(90);
   Serial.begin(9600);
   bt.begin(9600);
-  reply("CLAUDEBOT v2.1 ready");
+  reply("CLAUDEBOT v2.2 ready");
 }
 
 void loop() {

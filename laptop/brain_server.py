@@ -84,6 +84,9 @@ class Hub:
         self.last_sensors = ""
         self.started = time.time()
         self.brain_polling_since = 0.0                # when Claude last called wait_for_event
+        self.live_wanted = False                      # live camera on the dashboard
+        self.frame: bytes | None = None
+        self.frame_at = 0.0
 
     def init_async(self):
         self.events = asyncio.Queue()
@@ -117,6 +120,14 @@ class Hub:
                     self.phone_info.update(msg)
                     log(f"phone connected (app v{msg.get('version')})")
                     await self.event({"type": "phone_connected", "app_version": msg.get("version")})
+                    if self.live_wanted:
+                        await self.to_phone({"type": "live", "enabled": True})
+                elif t == "frame":
+                    try:
+                        self.frame = base64.b64decode(msg.get("jpeg", ""))
+                        self.frame_at = time.time()
+                    except Exception:
+                        pass
                 elif t == "status":
                     self.phone_info.update(msg)
                 elif t == "latency":
@@ -274,6 +285,8 @@ def dashboard_state() -> dict:
         "feed": list(hub.feed)[-60:],
         "memory": sorted(p.name for p in MEM.iterdir() if p.is_file()),
         "has_photo": (LOGS / "last_look.jpg").exists(),
+        "live": hub.live_wanted,
+        "frame_age": round(time.time() - hub.frame_at, 1) if hub.frame else None,
     }
 
 
@@ -306,6 +319,12 @@ async def dashboard_action(a: dict) -> str:
     if kind == "look":
         data, err = await hub.photo()
         return "ok" if data else f"failed: {err}"
+    if kind == "live":
+        hub.live_wanted = bool(a.get("enabled"))
+        if not hub.live_wanted:
+            hub.frame = None
+        ok = await hub.to_phone({"type": "live", "enabled": hub.live_wanted, "fps": int(a.get("fps", 4))})
+        return ("live camera " + ("on" if hub.live_wanted else "off")) if ok else "phone not connected"
     if kind == "listen":
         ok = await hub.to_phone({"type": "listen", "enabled": bool(a.get("enabled", True)), "lang": a.get("lang", "en-IN")})
         return "ok" if ok else "phone not connected"
@@ -330,6 +349,9 @@ class DashHandler(BaseHTTPRequestHandler):
             self._send(200, f.read_bytes() if f.exists() else b"dashboard.html missing", "text/html; charset=utf-8")
         elif u.path == "/api/state":
             self._send(200, json.dumps(dashboard_state(), ensure_ascii=False).encode())
+        elif u.path == "/api/live.jpg":
+            f = hub.frame
+            self._send(200, f, "image/jpeg") if f else self._send(404, b"{}")
         elif u.path == "/api/photo":
             p = LOGS / "last_look.jpg"
             self._send(200, p.read_bytes(), "image/jpeg") if p.exists() else self._send(404, b"{}")
@@ -405,6 +427,9 @@ async def wait_for_event(timeout_seconds: int = 240) -> str:
 @mcp.tool()
 async def look() -> Image:
     """Take a photo with the robot's front camera (the side its face is on) and see it. Use sparingly."""
+    if hub.frame and time.time() - hub.frame_at < 1.5:          # live view is on: use the newest frame (instant)
+        (LOGS / "last_look.jpg").write_bytes(hub.frame)
+        return Image(data=hub.frame, format="jpeg")
     data, err = await hub.photo()
     if data is None:
         raise ValueError(f"look failed: {err}")
