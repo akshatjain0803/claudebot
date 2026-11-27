@@ -196,6 +196,15 @@ class BodyController(private val activity: ComponentActivity) {
         send(JSONObject().put("type", "latency").put("reply_ms", ms))
     }
 
+    private fun onUserStoppedTalking() {
+        // Instant reaction while Claude thinks: perk up + little chirp.
+        lastEventAt = System.currentTimeMillis()
+        if (baseEmotion == "sleepy") baseEmotion = "happy"
+        tempJob?.cancel()
+        state.update { it.copy(emotion = "thinking") }
+        voice.chirp("ack")
+    }
+
     private fun onBrainFound(url: String) {
         // Adopt the broadcast address if we're not connected (new Wi-Fi / hotspot / laptop IP changed).
         activity.runOnUiThread {
