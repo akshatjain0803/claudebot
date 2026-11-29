@@ -143,7 +143,7 @@ fun App(body: BodyController, openUrl: (String) -> Unit) {
         }
 
         Text(
-            "brain ${if (state.wifi) "●" else "○"}   body ${if (state.bt) "●" else "○"}   ear ${if (!state.micOn) "muted" else if (state.listening) "●" else "○"}${if (state.lastReplyMs > 0) "   ${"%.1f".format(state.lastReplyMs / 1000.0)}s" else ""}${if (state.mode != "off") "   ${state.mode}ing" else ""}   v${BuildConfig.VERSION_CODE}",
+            "brain ${if (state.wifi) "●" else "○"}   body ${if (state.bt) "●" else "○"}   ear ${if (!state.micOn) "muted" else if (state.listening) "●" else "○"}${if (state.lastReplyMs > 0) "   ${"%.1f".format(state.lastReplyMs / 1000.0)}s" else ""}${when (state.mode) { "off" -> ""; "home" -> "   going home"; "calibrate" -> "   calibrating"; else -> "   ${state.mode}ing" }}   v${BuildConfig.VERSION_CODE}",
             color = Color(0x66FFFFFF),
             fontSize = 11.sp,
             modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),

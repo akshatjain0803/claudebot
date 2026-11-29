@@ -3,7 +3,12 @@ package com.akshat.claudebot
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
+import com.google.android.gms.tasks.Tasks
 import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
@@ -17,6 +22,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.tan
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -46,6 +54,7 @@ class Autopilot(
     private val onMap: (JSONObject) -> Unit,                 // pose + new obstacle points, ~1/s
     private val heading: Heading,                            // phone gyroscope: which way we face
     private val onMirrorLearned: (Boolean) -> Unit = {},     // camera left/right worked out by itself
+    private val onSetting: (String, Float) -> Unit = { _, _ -> },   // learned calibration to save
 ) {
     /** Camera bumpers (free floor left/centre/right) + automatic mirror detection. */
     val vision = Vision { m -> flip = m; onMirrorLearned(m) }
@@ -58,7 +67,8 @@ class Autopilot(
         private set
 
     private companion object {
-        const val MAX_FWD = 75          // the sensor can't keep up above this
+        const val MAX_FWD = 75          // roam: the sensor can't keep up above this
+        const val FOLLOW_STOP_CM = 28   // follow until this close to the legs
         const val UNKNOWN_CM = 100      // what a "no echo" scan direction counts as
     }
 
@@ -91,6 +101,18 @@ class Autopilot(
     @Volatile private var rightCm = -1
     @Volatile private var bump: String? = null           // "edge" / "obstacle" / "side L" / "side R"
     @Volatile private var scanWaiter: CompletableDeferred<String>? = null
+    @Volatile private var distWaiter: CompletableDeferred<String>? = null
+
+    // ---- home: a printed QR code ("CLAUDEBOT-HOME") stuck at the robot's home spot, at camera height
+    var homeX = 0.0
+    var homeY = 0.0
+    var homeSet = false
+    private data class Marker(val bearing: Double, val distCm: Double, val cx: Float, val at: Long)
+    @Volatile private var marker: Marker? = null
+    private val qrScanner by lazy {
+        BarcodeScanning.getClient(BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
+    }
+    var markerSizeCm = 15.0     // printed QR side length
 
     // ---- position estimate (cm, radians; theta 0 = the way it faced when the map started)
     var x = 0.0
@@ -116,7 +138,7 @@ class Autopilot(
     fun start(newMode: String) {
         if (newMode == mode) return
         stop(silent = true)
-        if (newMode != "follow" && newMode != "roam") return
+        if (newMode !in listOf("follow", "roam", "home", "calibrate")) return
         if (!ensureDetector() && newMode == "follow") {
             onEvent("error", "person detector unavailable: $detectorError")
             return
@@ -125,15 +147,23 @@ class Autopilot(
         target = null
         // Head sweep only while roaming. Following steers by the camera, so the ultrasonic head stays
         // pointed ahead, where the walls are (a sweeping head missed walls and made the robot shake).
-        drive(if (newMode == "roam") "Q1" else "Q0")
-        camera.addConsumer("autopilot", 8) { bmp ->
+        drive(if (newMode == "roam" || newMode == "home") "Q1" else "Q0")
+        camera.addConsumer("autopilot", 10) { bmp ->
             val th = theta
             try { vision.process(bmp, th) } catch (_: Throwable) {}
             frameNo++
             if (mode == "follow" || frameNo % 3 == 0) detect(bmp, th)     // people: every frame when following
+            if (mode == "home" || frameNo % 6 == 0) findHomeMarker(bmp, th) // home QR: every frame when going home
         }
         if (odoJob == null) odoJob = scope.launch { odometryLoop() }
-        job = scope.launch { if (newMode == "follow") followLoop() else roamLoop() }
+        job = scope.launch {
+            when (newMode) {
+                "follow" -> followLoop()
+                "roam" -> roamLoop()
+                "home" -> homeLoop()
+                "calibrate" -> calibrateLoop()
+            }
+        }
         onEvent("started", newMode)
     }
 
@@ -177,6 +207,7 @@ class Autopilot(
                 return true
             }
             line.startsWith("SCAN") && scanWaiter != null -> { scanWaiter?.complete(line); return true }
+            line.startsWith("DIST") && distWaiter != null -> { distWaiter?.complete(line); return true }
             mode == "off" -> return false
             line.startsWith("STOP") -> {
                 setCurrent(0, 0)
@@ -311,6 +342,7 @@ class Autopilot(
         var searchDir = 1                      // +1 = search by spinning left (CCW)
         var phaseUntil = 0L
         var turning = false
+        var searchStart = 0L
         onFace("excited")
         while (scope.isActive && mode == "follow") {
             val now = SystemClock.elapsedRealtime()
@@ -318,6 +350,7 @@ class Autopilot(
             val t = target
             val age = if (t == null) Long.MAX_VALUE else now - t.at
             val rel = if (t == null) 0.0 else Math.toDegrees(wrap(t.bearing - theta))   // + = person is to my left
+            val dist = if (aheadFresh(now)) ahead else -1
 
             val b = bump
             if (b != null) {
@@ -325,57 +358,74 @@ class Autopilot(
                 when {
                     b == "edge" -> {
                         onEvent("edge", "stopped at an edge while following")
-                        wheels(-45, -45); delay(400); wheels(0, 0); delay(600)
+                        wheels(-45, -45); delay(400); wheels(0, 0); delay(500)
                     }
-                    b.startsWith("side") -> { turnInPlace(if (b == "side L") 1 else -1, 55); delay(250) }
-                    // the "obstacle" right in front is most likely the person's legs: just wait for them to move
-                    age < 1500 && abs(rel) < 30 -> { wheels(0, 0); delay(200) }
+                    b.startsWith("side") -> { turnInPlace(if (b == "side L") 1 else -1, 55); delay(200) }
+                    age < 2500 && abs(rel) < 35 -> wheels(0, 0)              // that's the person's legs: wait
                     else -> {                                                // something else in the way: step around it
-                        wheels(-50, -50); delay(300)
-                        turnInPlace(if (vision.freeL > vision.freeR) -1 else 1, 60); delay(300)
-                        wheels(0, 0); delay(150)
+                        wheels(-55, -55); delay(250)
+                        turnInPlace(if (vision.freeL > vision.freeR) -1 else 1, 60); delay(280)
+                        wheels(0, 0)
                     }
                 }
+                delay(60)
                 continue
             }
 
-            if (age < 4000 && t != null) {
-                // seen in the last 4 s: steer to where they are (gyro keeps the direction right while we turn)
-                if (lostTold && age < 700) { onEvent("found", "person in view again"); onFace("happy"); lostTold = false }
-                searchDir = if (rel >= 0) 1 else -1
-                val close = age < 1000 && (t.h > 0.8f || (ahead in 2..45 && abs(rel) < 20))
-                when {
-                    close -> {
-                        if (!nearTold) { onEvent("near", "person is close - waiting"); onFace("love"); nearTold = true }
-                        if (abs(rel) > 15) turnInPlace(if (rel > 0) -1 else 1, 40) else wheels(0, 0)
-                    }
-                    abs(rel) > 28 -> {                                       // they're off to the side: turn toward them
-                        turnInPlace(if (rel > 0) -1 else 1, if (abs(rel) > 60) 60 else 48)
-                    }
-                    age > 1200 -> wheels(0, 0)                              // facing where they were, but not seeing them: look
-                    else -> {
-                        if (nearTold && t.h < 0.65f) nearTold = false
-                        var fwd = when {
-                            t.h < 0.35f -> speed + 10
-                            t.h < 0.6f -> speed
-                            else -> speed - 10
-                        }.coerceAtMost(MAX_FWD)
-                        if (ahead in 2..80 || !aheadFresh(now)) fwd = min(fwd, speed - 15)
-                        if (vision.fresh && vision.freeC < 0.3f) fwd = min(fwd, speed - 15)
-                        val turn = (-rel * 1.6).toInt() + sideAvoid() + visionSteer(20f)
-                        wheels(fwd + turn, fwd - turn)
+            when {
+                // ---- I can see them (or did a moment ago): drive straight at them until ~28 cm from the legs
+                t != null && age < 900 -> {
+                    if (lostTold) { onEvent("found", "person in view again"); onFace("happy"); lostTold = false }
+                    searchStart = 0L
+                    searchDir = if (rel >= 0) 1 else -1
+                    val arrived = abs(rel) < 25 && dist in 2..FOLLOW_STOP_CM
+                    when {
+                        arrived -> {
+                            if (!nearTold) { onEvent("near", "right at their feet - waiting"); onFace("love"); nearTold = true }
+                            wheels(0, 0)
+                        }
+                        abs(rel) > 35 -> turnInPlace(if (rel > 0) -1 else 1, if (abs(rel) > 70) 75 else 60)
+                        else -> {
+                            if (dist > FOLLOW_STOP_CM + 15 || dist < 0) nearTold = false
+                            // speed from the ultrasonic distance (or, with no echo, from how big they look)
+                            var fwd = when {
+                                dist in 2..45 -> 45
+                                dist in 46..80 -> 65
+                                dist in 81..140 -> 85
+                                dist > 140 -> 100
+                                t.h > 0.9f -> 50                             // no echo but they fill the view: creep
+                                t.h > 0.6f -> 75
+                                else -> 100                                  // far away: full speed
+                            }
+                            if (vision.fresh && vision.freeC < 0.25f && dist !in 2..60) fwd = min(fwd, 60)
+                            val turn = (-rel * 1.8).toInt() + sideAvoid() + visionSteer(15f)
+                            wheels(fwd + turn, fwd - turn)
+                        }
                     }
                 }
-            } else {
-                // lost for more than 4 s: tell Claude once, then search - turn a bit, hold still to look, repeat
-                if (!lostTold) { onEvent("lost", "can't see anyone - searching"); onFace("curious"); lostTold = true; nearTold = false }
-                if (now >= phaseUntil) {
-                    turning = !turning
-                    phaseUntil = now + if (turning) 450 else 800
+                // ---- just went out of sight: keep going the way they went (people walk faster than me)
+                t != null && age < 3500 -> {
+                    when {
+                        abs(rel) > 30 -> turnInPlace(if (rel > 0) -1 else 1, 70)
+                        dist in 2..40 -> wheels(0, 0)
+                        else -> {
+                            val turn = (-rel * 1.8).toInt() + sideAvoid() + visionSteer(20f)
+                            wheels(85 + turn, 85 - turn)
+                        }
+                    }
                 }
-                if (turning) turnInPlace(-searchDir, 50) else wheels(0, 0)
+                // ---- lost: tell Claude once, then search toward where they went - turn, hold still, look
+                else -> {
+                    if (!lostTold) { onEvent("lost", "can't see anyone - searching"); onFace("curious"); lostTold = true; nearTold = false }
+                    if (searchStart == 0L) searchStart = now
+                    if (now >= phaseUntil) {
+                        turning = !turning
+                        phaseUntil = now + if (turning) 380 else 600
+                    }
+                    if (turning) turnInPlace(-searchDir, 60) else wheels(0, 0)
+                }
             }
-            delay(110)
+            delay(80)
         }
     }
 
@@ -447,6 +497,145 @@ class Autopilot(
             wheels(fwd + turn, fwd - turn)
             delay(130)
         }
+    }
+
+    // ------------------------------------------------------------------ home
+
+    /** Remember this spot as home (robot should be standing at its home spot). */
+    fun setHome() {
+        integrate()
+        homeX = x; homeY = y; homeSet = true
+    }
+
+    private fun findHomeMarker(bmp: Bitmap, thetaAtFrame: Double) {
+        val codes = try { Tasks.await(qrScanner.process(InputImage.fromBitmap(bmp, 0))) } catch (_: Throwable) { return }
+        val c = codes.firstOrNull { (it.rawValue ?: "").startsWith("CLAUDEBOT-HOME") } ?: return
+        val box = c.boundingBox ?: return
+        var cx = box.exactCenterX() / bmp.width
+        if (flip) cx = 1f - cx
+        val angSize = box.width().toDouble() / bmp.width * HFOV
+        val distCm = markerSizeCm / (2 * tan(angSize / 2))
+        val bearing = thetaAtFrame - (cx - 0.5f) * HFOV
+        marker = Marker(bearing, distCm, cx, SystemClock.elapsedRealtime())
+        // seeing home tells us where we are: fix the map drift
+        if (homeSet && distCm < 300) {
+            x = homeX - distCm * cos(bearing)
+            y = homeY - distCm * sin(bearing)
+        }
+    }
+
+    private suspend fun homeLoop() {
+        onFace("happy")
+        var searchTurns = 0.0
+        var lastTheta = theta
+        var phaseUntil = 0L
+        var turning = false
+        val started = SystemClock.elapsedRealtime()
+        while (scope.isActive && mode == "home") {
+            val now = SystemClock.elapsedRealtime()
+            integrate()
+            val b = bump
+            bump = null
+            val m = marker?.takeIf { now - it.at < 900 }
+            val dist = if (aheadFresh(now)) ahead else -1
+            if (m != null) {
+                // ---- I can see the home marker: drive to it
+                searchTurns = 0.0
+                val rel = Math.toDegrees(wrap(m.bearing - theta))
+                if (m.distCm < 35 || (dist in 2..25 && abs(rel) < 20)) {
+                    wheels(0, 0)
+                    integrate()
+                    if (homeSet) { x = homeX; y = homeY }
+                    onFace("love")
+                    finish("home", "arrived home")
+                    return
+                }
+                if (b != null && b != "edge") { wheels(0, 0); delay(200); continue }
+                if (abs(rel) > 20) turnInPlace(if (rel > 0) -1 else 1, 55)
+                else {
+                    val fwd = if (m.distCm < 80) 45 else 70
+                    val turn = (-rel * 1.6).toInt()
+                    wheels(fwd + turn, fwd - turn)
+                }
+            } else {
+                val dx = homeX - x
+                val dy = homeY - y
+                val far = hypot(dx, dy)
+                if (!homeSet || far < 45) {
+                    // ---- should be close: spin slowly looking for the QR
+                    if (now >= phaseUntil) { turning = !turning; phaseUntil = now + if (turning) 350 else 700 }
+                    if (turning) turnInPlace(1, 50) else wheels(0, 0)
+                    searchTurns += abs(theta - lastTheta)
+                    if (searchTurns > 4 * Math.PI || now - started > 120_000) {
+                        wheels(0, 0)
+                        finish("error", "couldn't find my home marker")
+                        return
+                    }
+                } else {
+                    // ---- head toward where home is on the map, avoiding things on the way
+                    val blocked = b != null || (dist in 2..stopCm(60)) || (vision.fresh && vision.freeC < 0.2f)
+                    if (blocked) {
+                        wheels(-50, -50); delay(300); wheels(0, 0)
+                        turnBy(if (vision.freeL >= vision.freeR) 50.0 else -50.0)
+                        val until = SystemClock.elapsedRealtime() + 700
+                        while (SystemClock.elapsedRealtime() < until && mode == "home" && bump == null) { wheels(60, 60); delay(100) }
+                        continue
+                    }
+                    val rel = Math.toDegrees(wrap(atan2(dy, dx) - theta))
+                    if (abs(rel) > 25) turnInPlace(if (rel > 0) -1 else 1, 55)
+                    else {
+                        val fwd = if (far < 100) 50 else 70
+                        val turn = (-rel * 1.5).toInt() + sideAvoid() + visionSteer(25f)
+                        wheels(fwd + turn, fwd - turn)
+                    }
+                }
+            }
+            lastTheta = theta
+            delay(90)
+        }
+    }
+
+    // ------------------------------------------------------------------ calibration
+
+    /** Learn how fast the robot really drives: face a wall 1-2.5 m away, drive 1 s, compare the distances. */
+    private suspend fun calibrateLoop() {
+        val d0 = readDist()
+        if (d0 == null || d0 !in 80..250) {
+            finish("error", "calibration needs a wall straight ahead, 1 to 2.5 m away (saw ${d0 ?: "nothing"} cm)"); return
+        }
+        val pct = 60
+        val until = SystemClock.elapsedRealtime() + 1000
+        while (SystemClock.elapsedRealtime() < until && mode == "calibrate") { wheels(pct, pct); delay(100) }
+        wheels(0, 0)
+        delay(400)
+        val d1 = readDist()
+        if (d1 == null || d1 >= d0) { finish("error", "calibration failed (no movement measured)"); return }
+        val k = ((d0 - d1) / 1.0 / pct).toFloat()
+        if (k in 0.15f..2.0f) {
+            cmPerSecPerPct = k
+            onSetting("cm_per_pct", k)
+            finish("calibrated", "drove ${d0 - d1} cm in 1 s at $pct% -> ${"%.2f".format(k)} cm/s per %")
+        } else finish("error", "calibration gave a strange result ($k) - not saved")
+    }
+
+    /** End the current mode and report how it went. */
+    private fun finish(state: String, detail: String) {
+        stop(silent = true)
+        onEvent(state, detail)
+    }
+
+    private suspend fun readDist(): Int? {
+        val vals = mutableListOf<Int>()
+        repeat(3) {
+            val w = CompletableDeferred<String>()
+            distWaiter = w
+            drive("D")
+            val r = withTimeoutOrNull(1000) { w.await() }
+            distWaiter = null
+            r?.split(" ")?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }?.let { vals += it }
+            delay(80)
+        }
+        return vals.sorted().getOrNull(vals.size / 2)
     }
 
     /** Stop, look in 5 directions, turn toward the most open one. */

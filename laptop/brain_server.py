@@ -210,7 +210,10 @@ class Hub:
                     await self.update_streaming()
                     if self.map.trail:                     # carry on the saved map where we left off
                         x, y, th = self.map.pose
-                        await self.to_phone({"type": "map_pose", "x": x, "y": y, "theta": th})
+                        mp = {"type": "map_pose", "x": x, "y": y, "theta": th}
+                        if "home" in self.map.places:
+                            mp["hx"], mp["hy"] = self.map.places["home"]
+                        await self.to_phone(mp)
                 elif t == "frame":
                     try:
                         self.frame = base64.b64decode(msg.get("jpeg", ""))
@@ -238,6 +241,11 @@ class Hub:
                     self.heard_at = time.time()
                     self.note("heard", f"{msg.get('text', '')}   (loudness {msg.get('loud_db', '?')} dB, ears {msg.get('ear_ms', '?')} ms)")
                     await self.event(msg)
+                elif t == "home_set":
+                    self.map.places["home"] = [int(msg.get("x", 0)), int(msg.get("y", 0))]
+                    self.map.dirty = True
+                    self.map.save()
+                    self.note("event", "home position saved")
                 elif t == "ignored":
                     self.note("ignored", f"{msg.get('text', '')}   (too quiet: {msg.get('loud_db', 0):.1f} dB - background talk?)")
                 elif t == "map":
@@ -469,6 +477,17 @@ async def dashboard_action(a: dict) -> str:
         await hub.event({"type": "attention", "level": lvl})
         hub.note("event", f"(dashboard) Claude attention -> {lvl}")
         return f"attention {lvl}"
+    if kind == "hold":                       # hold-to-drive from the dashboard: fire and forget, no waiting
+        l = max(-100, min(100, int(a.get("l", 0)))); r = max(-100, min(100, int(a.get("r", 0))))
+        body = f"W{l},{r}"
+        x = 0
+        for ch in body:
+            x ^= ord(ch)
+        ok = await hub.to_phone({"type": "robot", "cmd": f"{body}*{x}", "id": "hold"})
+        return "ok" if ok else "phone not connected"
+    if kind == "set_home":
+        ok = await hub.to_phone({"type": "set_home"})
+        return "home set here" if ok else "phone not connected"
     if kind == "ear_gate":
         ok = await hub.to_phone({"type": "ear_gate", "db": float(a.get("db", 3))})
         return f"ears: only speech louder than {a.get('db')} dB above room noise" if ok else "phone not connected"
@@ -789,6 +808,23 @@ async def label_place(name: str) -> str:
     hub.map.dirty = True
     hub.map.save()
     return f"labelled '{name}' at x={hub.map.pose[0]} y={hub.map.pose[1]}"
+
+
+@mcp.tool()
+async def go_home() -> str:
+    """
+    Drive back to the home spot: heads there using the map, then finds the printed home QR code and parks in
+    front of it. You get a mode event 'home' when it arrives (or 'error' if it can't find the marker).
+    """
+    ok = await hub.to_phone({"type": "mode", "mode": "home"})
+    return "going home" if ok else "phone not connected"
+
+
+@mcp.tool()
+async def set_home() -> str:
+    """Remember the robot's current position as home (only when Akshat says this is your home spot)."""
+    ok = await hub.to_phone({"type": "set_home"})
+    return "home saved" if ok else "phone not connected"
 
 
 @mcp.tool()

@@ -116,6 +116,7 @@ class BodyController(private val activity: ComponentActivity) {
             onFace = { e -> if (!state.value.speaking) setEmotion(e) },
             onMap = { o -> send(o.put("type", "map")) },
             heading = heading,
+            onSetting = { k, v -> prefs.edit().putFloat(if (k == "cm_per_pct") "cm_per_pct" else k, v).apply() },
             onMirrorLearned = { m ->
                 prefs.edit().putBoolean("follow_flip", m).apply()
                 send(JSONObject().put("type", "robot").put("line", "INFO camera left/right learned: " + (if (m) "mirrored" else "normal")))
@@ -125,6 +126,9 @@ class BodyController(private val activity: ComponentActivity) {
             flip = prefs.getBoolean("follow_flip", false)
             cmPerSecPerPct = prefs.getFloat("cm_per_pct", 0.5f)
             degPerSecPerPct = prefs.getFloat("deg_per_pct", 2.1f)
+            if (prefs.contains("home_x")) {
+                homeX = prefs.getFloat("home_x", 0f).toDouble(); homeY = prefs.getFloat("home_y", 0f).toDouble(); homeSet = true
+            }
             speed = prefs.getInt("follow_speed", 65)
         }
 
@@ -191,7 +195,17 @@ class BodyController(private val activity: ComponentActivity) {
             "roam_hint" -> autopilot.hint = m.optString("direction").ifBlank { null }
             "map_reset" -> autopilot.resetMap()
             "ear_gate" -> { earGate = m.optDouble("db", 3.0).toFloat(); sendStatus() }
-            "map_pose" -> autopilot.restorePose(m.optDouble("x"), m.optDouble("y"), m.optDouble("theta"))
+            "map_pose" -> {
+                autopilot.restorePose(m.optDouble("x"), m.optDouble("y"), m.optDouble("theta"))
+                if (m.has("hx")) {
+                    autopilot.homeX = m.optDouble("hx"); autopilot.homeY = m.optDouble("hy"); autopilot.homeSet = true
+                }
+            }
+            "set_home" -> {
+                autopilot.setHome()
+                prefs.edit().putFloat("home_x", autopilot.homeX.toFloat()).putFloat("home_y", autopilot.homeY.toFloat()).apply()
+                send(JSONObject().put("type", "home_set").put("x", autopilot.homeX).put("y", autopilot.homeY))
+            }
             "follow_settings" -> {
                 if (m.has("flip")) { autopilot.flip = m.optBoolean("flip"); prefs.edit().putBoolean("follow_flip", autopilot.flip).apply() }
                 if (m.has("cm_per_pct")) { autopilot.cmPerSecPerPct = m.optDouble("cm_per_pct").toFloat(); prefs.edit().putFloat("cm_per_pct", autopilot.cmPerSecPerPct).apply() }
@@ -317,9 +331,12 @@ class BodyController(private val activity: ComponentActivity) {
         val stopWords = listOf(" stop", "ruko", "ruk ja", "ruk jao", "रुको", "रुक जा", "बस ", " bas ", "stay")
         val followWords = listOf("follow me", "follow kar", "mere peeche", "mere piche", "peeche aao", "piche aao", "मेरे पीछे", "पीछे आओ", "start following")
         val roamWords = listOf("roam", "go explore", "explore", "ghoomo", "ghum lo", "घूमो", "घूम")
+        val homeWords = listOf("go home", "go to home", "ghar jao", "ghar chalo", "home jao", "घर जाओ", "घर चलो")
+        val comeWords = listOf("come here", "idhar aao", "idhar aa", "paas aao", "इधर आओ", "पास आओ")
         when {
             stopWords.any { it in t } && autopilot.mode != "off" -> { setMode("off"); voice.chirp("ack") }
-            followWords.any { it in t } -> { setMode("follow"); voice.chirp("happy") }
+            homeWords.any { it in t } -> { setMode("home"); voice.chirp("happy") }
+            followWords.any { it in t } || comeWords.any { it in t } -> { setMode("follow"); voice.chirp("happy") }
             roamWords.any { it in t } && autopilot.mode != "roam" -> { setMode("roam"); voice.chirp("happy") }
         }
     }

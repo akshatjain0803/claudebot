@@ -76,4 +76,6 @@ dependencies {
 
     // on-device person detection for follow mode
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
+    // home marker (QR code) detection, model bundled in the app
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
 }

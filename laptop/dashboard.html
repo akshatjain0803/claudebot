@@ -86,6 +86,8 @@
     <div class="row" style="margin-top:10px">
       <input type="text" id="talk" placeholder="Talk to ClaudeBot (goes to Claude, like speaking)…">
       <button class="primary" onclick="talk()">Send</button>
+      <button id="micTalk" title="Click, speak, and it goes to ClaudeBot (uses this computer's microphone)">🎤 Speak</button>
+      <select id="micLang" style="flex:0 0 auto"><option value="en-IN">English</option><option value="hi-IN">हिंदी</option></select>
       <button onclick="sayDirect()" title="Speak this text directly, without Claude">Say it</button>
     </div>
   </section>
@@ -103,6 +105,13 @@
     </div>
     <div class="hint" id="attHint"></div>
 
+    <h2 style="margin-top:18px">Home</h2>
+    <div class="row">
+      <button onclick="if(confirm('Is the robot standing at its home spot, facing the printed home QR code?')) act({kind:'set_home'})">🏠 Set home here</button>
+      <button class="primary" onclick="act({kind:'mode',mode:'home'})">🏠 Go home</button>
+      <button onclick="if(confirm('Point the robot straight at a wall 1 to 2.5 m away. It will drive forward for 1 second.')) act({kind:'mode',mode:'calibrate'})">📏 Calibrate speed</button>
+    </div>
+
     <h2 style="margin-top:18px">Modes</h2>
     <div class="row">
       <button id="mFollow" onclick="act({kind:'mode',mode:'follow'})">🚶 Follow me</button>
@@ -117,10 +126,11 @@
     </div>
 
     <h2 style="margin-top:18px">Drive</h2>
+    <div class="hint" style="margin:0 0 4px">Hold a button (or arrow keys / W A S D) to keep driving; let go to stop.</div>
     <div class="pad">
-      <span></span><button onclick="drive('forward')">▲</button><span></span>
-      <button onclick="drive('left')">◀</button><button class="stop" onclick="raw('S')">■</button><button onclick="drive('right')">▶</button>
-      <span></span><button onclick="drive('backward')">▼</button><span></span>
+      <button data-hold="fl">◤</button><button data-hold="f">▲</button><button data-hold="fr">◥</button>
+      <button data-hold="l">◀</button><button class="stop" onclick="holdStop();raw('S')">■</button><button data-hold="r">▶</button>
+      <span></span><button data-hold="b">▼</button><span></span>
     </div>
     <div class="row">
       <span class="hint" style="margin:0">Step</span>
@@ -195,6 +205,54 @@ async function act(a){
 }
 const raw = cmd => act({kind:"raw",cmd});
 const drive = dir => act({kind:"drive",dir,ms:+$("ms").value});
+
+// ---- hold-to-drive: keep sending wheel speeds while a button / key is held (the robot stops by itself 0.7 s after the last one)
+let holdTimer = null, holdDir = null;
+function wheelsFor(d){
+  const v = +$("speed").value, t = Math.round(v * 0.8);
+  return {f:[v,v], b:[-v,-v], l:[-t,t], r:[t,-t], fl:[Math.round(v*0.45),v], fr:[v,Math.round(v*0.45)]}[d];
+}
+function holdStart(d){
+  if (holdDir === d) return;
+  holdStop(true); holdDir = d;
+  const send = () => { const [l,r] = wheelsFor(holdDir); fetch("/api/action",{method:"POST",body:JSON.stringify({kind:"hold",l,r})}); };
+  send(); holdTimer = setInterval(send, 200);
+}
+function holdStop(quiet){
+  if (holdTimer) clearInterval(holdTimer);
+  holdTimer = null;
+  if (holdDir && !quiet) for (let i = 0; i < 2; i++) setTimeout(() => fetch("/api/action",{method:"POST",body:JSON.stringify({kind:"hold",l:0,r:0})}), i*120);
+  holdDir = null;
+}
+document.querySelectorAll("[data-hold]").forEach(b => {
+  b.addEventListener("pointerdown", e => { e.preventDefault(); b.setPointerCapture(e.pointerId); holdStart(b.dataset.hold); });
+  ["pointerup","pointercancel","lostpointercapture"].forEach(ev => b.addEventListener(ev, () => holdStop()));
+});
+const KEYS = {ArrowUp:"f", w:"f", ArrowDown:"b", s:"b", ArrowLeft:"l", a:"l", ArrowRight:"r", d:"r", q:"fl", e:"fr"};
+document.addEventListener("keydown", e => { if (e.target.tagName === "INPUT") return; const d = KEYS[e.key]; if (d) { e.preventDefault(); holdStart(d); } });
+document.addEventListener("keyup", e => { if (KEYS[e.key] && holdDir === KEYS[e.key]) holdStop(); });
+window.addEventListener("blur", () => holdStop());
+
+// ---- speak to the robot through this computer's microphone (Chrome / Edge speech recognition)
+(function(){
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = $("micTalk");
+  if (!SR) { btn.disabled = true; btn.title = "This browser can't do speech recognition - use Chrome or Edge"; return; }
+  let rec = null;
+  btn.onclick = () => {
+    if (rec) { rec.stop(); return; }
+    rec = new SR(); rec.lang = $("micLang").value; rec.interimResults = true; rec.continuous = false;
+    btn.textContent = "● Listening…"; btn.className = "stop";
+    rec.onresult = ev => {
+      const r = ev.results[ev.results.length - 1];
+      $("talk").value = r[0].transcript;
+      if (r.isFinal) { const t = r[0].transcript.trim(); $("talk").value = ""; if (t) act({kind:"talk", text:t}); }
+    };
+    rec.onerror = ev => toast("mic: " + ev.error);
+    rec.onend = () => { rec = null; btn.textContent = "🎤 Speak"; btn.className = ""; };
+    rec.start();
+  };
+})();
 function talk(){ const t=$("talk").value.trim(); if(!t) return; $("talk").value=""; act({kind:"talk",text:t}); }
 function sayDirect(){ const t=$("talk").value.trim(); if(!t) return; $("talk").value=""; act({kind:"say",text:t}); }
 $("talk").addEventListener("keydown", e => { if(e.key==="Enter") talk(); });
