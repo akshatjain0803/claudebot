@@ -79,7 +79,7 @@ class Autopilot(
         job = null
         camera.removeConsumer("autopilot")
         if (was != "off") {
-            drive("W0,0")
+            drive("W0,0"); lastCmd = ""
             mode = "off"
             if (!silent) onEvent("stopped", was)
         }
@@ -97,7 +97,7 @@ class Autopilot(
             mode == "off" -> return false
             line.startsWith("STOP edge") -> { bump = "edge"; return true }
             line.startsWith("STOP obstacle") -> { bump = "obstacle"; return true }
-            line.startsWith("DONE drive") -> return true
+            line.startsWith("DONE drive") || line.startsWith("ERR") -> return true
         }
         return false
     }
@@ -162,10 +162,10 @@ class Autopilot(
                 bump = null
                 if (b == "edge") {
                     onEvent("edge", "stopped at an edge while following")
-                    drive("W-45,-45"); delay(400); drive("W0,0"); delay(600)
+                    send("W-45,-45"); delay(400); send("W0,0"); delay(600)
                 } else if (b == "obstacle" && (target?.h ?: 0f) < 0.6f) {
                     // something is in the way and it isn't the person: back off and swing around it
-                    drive("W-50,-50"); delay(300)
+                    send("W-50,-50"); delay(300)
                     val side = if ((target?.cx ?: 0.5f) >= 0.5f) 1 else -1
                     turnInPlace(side, 60); delay(350)
                     wheels(speed, speed); delay(250)
@@ -181,7 +181,7 @@ class Autopilot(
                 if (close) {
                     if (!nearTold) { onEvent("near", "person is close - waiting"); onFace("love"); nearTold = true }
                     // stay facing them
-                    if (abs(err) > 0.18f) turnInPlace(lastSide, 40) else drive("W0,0")
+                    if (abs(err) > 0.18f) turnInPlace(lastSide, 40) else send("W0,0")
                 } else {
                     if (nearTold && t.h < 0.7f) nearTold = false
                     if (abs(err) > 0.28f) {
@@ -202,11 +202,11 @@ class Autopilot(
                 val lostFor = now - lostSince
                 if (lostFor > 1500 && !lostTold) { onEvent("lost", "can't see anyone - searching"); onFace("curious"); lostTold = true }
                 if (lostFor < 700) {
-                    drive("W0,0")                                  // brief pause: maybe just a missed frame
+                    send("W0,0")                                  // brief pause: maybe just a missed frame
                 } else if (now < searchTurnUntil) {
                     turnInPlace(lastSide, 45)
                 } else if (now < searchPauseUntil) {
-                    drive("W0,0")                                  // hold still so the camera gets a sharp look
+                    send("W0,0")                                  // hold still so the camera gets a sharp look
                 } else {
                     val slow = lostFor > 20_000
                     searchTurnUntil = now + if (slow) 350 else 500
@@ -230,17 +230,17 @@ class Autopilot(
             val blocked = b != null || (dist in 2..40)
             if (blocked) {
                 if (b == "edge") onEvent("edge", "found an edge while roaming - turned away")
-                drive("W-50,-50"); delay(if (b == "edge") 600 else 350)
+                send("W-50,-50"); delay(if (b == "edge") 600 else 350)
                 val dir = if (Random.nextBoolean()) 1 else -1
                 val turnMs = Random.nextLong(450, 1100)
                 val until = SystemClock.elapsedRealtime() + turnMs
                 while (SystemClock.elapsedRealtime() < until && mode == "roam") { turnInPlace(dir, 55); delay(120) }
-                drive("W0,0"); delay(150)
+                send("W0,0"); delay(150)
                 dist = -1
                 continue
             }
             if (now > nextPause) {
-                drive("W0,0")
+                send("W0,0")
                 onEvent("pause", "stopped for a look around")
                 delay(2500)
                 nextPause = SystemClock.elapsedRealtime() + Random.nextLong(25_000, 45_000)
@@ -262,13 +262,25 @@ class Autopilot(
 
     private fun turnInPlace(dir: Int, pct: Int) = wheels(dir * pct, -dir * pct)
 
-    /** Send wheel speeds; tiny values are bumped up so the motors actually turn. */
+    private var lastCmd = ""
+    private var lastCmdAt = 0L
+
+    /** Send wheel speeds; tiny values are bumped up so the motors actually turn.
+     *  Unchanged commands are only repeated every 300 ms (keep-alive), to keep the serial line quiet. */
     private fun wheels(l: Int, r: Int) {
         fun fix(v: Int): Int {
-            val c = v.coerceIn(-100, 100)
+            val c = (v.coerceIn(-100, 100) / 3) * 3          // coarse steps -> fewer "changes"
             return if (c != 0 && abs(c) < 35) 35 * (if (c > 0) 1 else -1) else c
         }
-        drive("W${fix(l)},${fix(r)}")
+        send("W${fix(l)},${fix(r)}")
+    }
+
+    private fun send(cmd: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (cmd == lastCmd && now - lastCmdAt < 300) return
+        lastCmd = cmd
+        lastCmdAt = now
+        drive(cmd)
     }
 
     fun status(): String = "$mode${if (mode != "off") " people=$peopleSeen dist=$dist" else ""}"

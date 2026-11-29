@@ -75,7 +75,7 @@
       <div class="stat"><div class="k">Body (Bluetooth)</div><div class="v"><span class="dot" id="dBt"></span><span id="sBt">—</span></div></div>
       <div class="stat"><div class="k">Ears <button id="micBtn" style="padding:1px 8px;font-size:11px;margin-left:6px" onclick="toggleMic()">mute</button></div><div class="v" id="sEars">—</div></div>
       <div class="stat"><div class="k">Avg reply time</div><div class="v" id="sLat">—</div></div>
-      <div class="stat"><div class="k">App · uptime</div><div class="v" id="sApp">—</div></div>
+      <div class="stat"><div class="k">App · uptime · phone 🔋</div><div class="v" id="sApp">—</div></div>
     </div>
   </section>
 
@@ -230,7 +230,8 @@ async function poll(){
     $("micBtn").textContent = micOn ? "mute" : "unmute";
     $("sLat").textContent = s.latency_avg==null ? "—" : s.latency_avg.toFixed(1)+" s";
     const up = s.uptime_s, v = s.phone_info && s.phone_info.version;
-    $("sApp").textContent = (v ? "v"+v : "—") + " · " + (up>3600 ? Math.floor(up/3600)+"h" : Math.floor(up/60)+"m");
+    const pb = s.phone_info && s.phone_info.phone_battery;
+    $("sApp").textContent = (v ? "v"+v : "—") + " · " + (up>3600 ? Math.floor(up/3600)+"h" : Math.floor(up/60)+"m") + (pb!=null ? " · "+pb+"%" : "");
     $("bars").innerHTML = s.latency.map(x => `<div class="${x>5?'slow':x>3?'mid':''}" style="height:${Math.min(100,x/8*100)}%" title="${x}s"></div>`).join("");
     parseSens(s.sensors);
     const pi = s.phone_info || {};

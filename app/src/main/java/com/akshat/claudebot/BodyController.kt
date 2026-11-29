@@ -90,6 +90,7 @@ class BodyController(private val activity: ComponentActivity) {
             onLine = { line -> activity.runOnUiThread { onRobotLine(line) } },
             onConnected = { c ->
                 state.update { it.copy(bt = c) }
+                btSince = if (c) System.currentTimeMillis() else 0L
                 sendStatus()
             },
         )
@@ -294,7 +295,13 @@ class BodyController(private val activity: ComponentActivity) {
         }
     }
 
+    private var btSince = 0L
+
     private fun onRobotLine(line: String) {
+        // The Arduino restarting on its own while connected = its power dipped (weak battery / power bank).
+        if (line.startsWith("CLAUDEBOT v") && btSince > 0 && System.currentTimeMillis() - btSince > 5000) {
+            send(JSONObject().put("type", "robot").put("line", "RESET power dipped - battery may be low"))
+        }
         if (::autopilot.isInitialized && autopilot.onRobotLine(line)) {
             // telemetry for the dashboard, at most once a second
             val now = System.currentTimeMillis()
@@ -339,9 +346,13 @@ class BodyController(private val activity: ComponentActivity) {
         }
     }
 
+    private var statusTick = 0
+
     private suspend fun instinctLoop() {
         while (true) {
             delay(5000)
+            statusTick++
+            if (statusTick % 12 == 0) sendStatus()          // every minute: battery etc. for the dashboard
             val idle = System.currentTimeMillis() - lastEventAt
             val s = state.value
             if (idle > 120_000 && s.emotion != "sleepy" && !s.speaking) {
@@ -372,6 +383,11 @@ class BodyController(private val activity: ComponentActivity) {
         if (::brain.isInitialized) brain.send(o)
     }
 
+    private fun phoneBattery(): Int {
+        val bm = activity.getSystemService(Context.BATTERY_SERVICE) as android.os.BatteryManager
+        return bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+    }
+
     private fun sendStatus() {
         if (!::bt.isInitialized) return
         send(
@@ -380,6 +396,7 @@ class BodyController(private val activity: ComponentActivity) {
                 .put("ears", if (::voice.isInitialized) voice.engine else "?")
                 .put("live", if (::camera.isInitialized) camera.live else false)
                 .put("mic", micOn)
+                .put("phone_battery", phoneBattery())
                 .put("mode", if (::autopilot.isInitialized) autopilot.status() else "off")
                 .put("follow_flip", if (::autopilot.isInitialized) autopilot.flip else false)
                 .put("version", BuildConfig.VERSION_CODE)

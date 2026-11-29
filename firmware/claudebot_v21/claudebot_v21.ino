@@ -1,5 +1,5 @@
 // =====================================================================
-//  ClaudeBot firmware v2.4  -  body, reflexes and senses
+//  ClaudeBot firmware v2.5  -  body, reflexes and senses
 //  Board: Arduino Uno + Roinco L293D motor shield + HC-05 + SG90 servo
 //
 //  Wiring:
@@ -18,8 +18,9 @@
 //    G1/G0 edge guard on/off
 //    Y<+-deg>  nudge the head's "straight ahead" position (saved), e.g. Y-5 / Y5
 //    W<l>,<r>  continuous drive, wheel speeds -100..100 (e.g. W60,40). Must be repeated at least every
-//              500 ms or the robot stops (used by follow / roam modes on the phone). Streams
-//              "T <dist> <floorL><floorR>" telemetry every 150 ms while driving. W0,0 = stop. (stops forward moves at a table edge / stairs)
+//              700 ms or the robot stops (used by follow / roam modes on the phone). Each W is answered
+//              with "T <dist> <floorL><floorR>" (answer-only, so we never talk while the phone talks:
+//              SoftwareSerial can't send and receive at the same time). W0,0 = stop. (stops forward moves at a table edge / stairs)
 //    ?  status
 //  Spontaneous lines:  STOP obstacle Ncm | STOP edge L/R/LR | LIFTED | LANDED
 // =====================================================================
@@ -196,7 +197,8 @@ void startDrive(const String &args) {
   }
   wL = l; wR = r;
   driveMode = true;
-  driveUntil = millis() + 500;
+  driveUntil = millis() + 700;
+  reply("T " + String(lastDist) + " " + String(floorL() ? 1 : 0) + String(floorR() ? 1 : 0));
 }
 
 void updateDrive() {
@@ -224,10 +226,6 @@ void updateDrive() {
   }
   setWheel(L_DIR, L_PWM, wL);
   setWheel(R_DIR, R_PWM, wR);
-  if (now - lastTele >= 150) {
-    lastTele = now;
-    reply("T " + String(lastDist) + " " + String(floorL() ? 1 : 0) + String(floorR() ? 1 : 0));
-  }
 }
 
 // picked up / put down detection (both sensors lose the floor while not moving)
@@ -261,6 +259,14 @@ void learnFloor() {
 void handle(String c) {
   c.trim();
   if (c.length() == 0) return;
+  // Bytes can get garbled on SoftwareSerial. Rescue a drive command from the end of the line,
+  // and silently drop other garbage (answering it only causes more collisions).
+  int w = c.lastIndexOf('W');
+  if (w > 0) c = c.substring(w);
+  for (unsigned int i = 0; i < c.length(); i++) {
+    char ch = c[i];
+    if (ch < 32 || ch > 126) return;
+  }
   char k = toupper(c[0]);
   int v = c.length() > 1 ? c.substring(1).toInt() : 0;
   switch (k) {
@@ -286,7 +292,7 @@ void handle(String c) {
             " dist=" + String(readDistance()));
       break;
     case '?':
-      reply(String("STATUS v2.4 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) + " head=" + String(headCenter) +
+      reply(String("STATUS v2.5 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) + " head=" + String(headCenter) +
             " dist=" + String(readDistance()) + " edge=" + (edgeSide().length() ? edgeSide() : "none") +
             " guard=" + (edgeGuard ? "1" : "0"));
       break;
@@ -314,7 +320,7 @@ void setup() {
   lookTo(90);
   Serial.begin(9600);
   bt.begin(9600);
-  reply("CLAUDEBOT v2.4 ready");
+  reply("CLAUDEBOT v2.5 ready");
 }
 
 void loop() {
