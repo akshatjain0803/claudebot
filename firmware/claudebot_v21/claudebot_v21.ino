@@ -1,5 +1,5 @@
 // =====================================================================
-//  ClaudeBot firmware v2.5  -  body, reflexes and senses
+//  ClaudeBot firmware v2.6  -  body, reflexes and senses
 //  Board: Arduino Uno + Roinco L293D motor shield + HC-05 + SG90 servo
 //
 //  Wiring:
@@ -16,10 +16,11 @@
 //    P probe: raw sensor readings  ->  "SENS irL=0 irR=0 floorL=1 floorR=1 dist=34"
 //    K learn floor: hold robot ON the floor, send K -> saves what "floor" looks like
 //    G1/G0 edge guard on/off
+//    Q1/Q0     head sweep while driving on/off (looks left / ahead / right to avoid side bumps)
 //    Y<+-deg>  nudge the head's "straight ahead" position (saved), e.g. Y-5 / Y5
 //    W<l>,<r>  continuous drive, wheel speeds -100..100 (e.g. W60,40). Must be repeated at least every
 //              700 ms or the robot stops (used by follow / roam modes on the phone). Each W is answered
-//              with "T <dist> <floorL><floorR>" (answer-only, so we never talk while the phone talks:
+//              with "T <ahead> <left> <right> <floorL><floorR>" (cm, -1 = nothing; answer-only, so we never talk while the phone talks:
 //              SoftwareSerial can't send and receive at the same time). W0,0 = stop. (stops forward moves at a table edge / stairs)
 //    ?  status
 //  Spontaneous lines:  STOP obstacle Ncm | STOP edge L/R/LR | LIFTED | LANDED
@@ -69,6 +70,12 @@ bool driveMode = false;
 int wL = 0, wR = 0;
 unsigned long driveUntil = 0, lastTele = 0, lastDriveDist = 0;
 int lastDist = -1, lastValidDist = -1;
+// head sweep while driving: ahead, left, ahead, right
+bool sweepOn = true;
+const int SWEEP[4] = {90, 135, 90, 45};
+const int SIDE_STOP_CM = 12;
+int sweepIdx = 0;
+int distL = -1, distR = -1;
 unsigned long lastValidAt = 0;
 unsigned long liftChangeAt = 0;
 
@@ -180,8 +187,10 @@ void setWheel(int dirPin, int pwmPin, int pct) {
 }
 
 void endDrive(const String &why) {
+  bool was = driveMode;
   driveMode = false; wL = wR = 0;
   setMotors(0, 0, 0);
+  if (was && sweepOn) { sweepIdx = 0; lookTo(90); }     // look ahead again, servo releases itself
   if (why.length()) reply(why);
 }
 
@@ -199,7 +208,7 @@ void startDrive(const String &args) {
   wL = l; wR = r;
   driveMode = true;
   driveUntil = millis() + 700;
-  reply("T " + String(lastDist) + " " + String(floorL() ? 1 : 0) + String(floorR() ? 1 : 0));
+  reply("T " + String(lastDist) + " " + String(distL) + " " + String(distR) + " " + String(floorL() ? 1 : 0) + String(floorR() ? 1 : 0));
 }
 
 void updateDrive() {
@@ -219,16 +228,28 @@ void updateDrive() {
       return;
     }
   }
-  if (now - lastDriveDist >= 70) {
+  unsigned long gap = sweepOn ? 120 : 70;          // sweeping: give the servo time to arrive
+  if (now - lastDriveDist >= gap) {
     lastDriveDist = now;
+    int angle = sweepOn ? SWEEP[sweepIdx] : 90;
     int d = readDistance();
-    // A wall approached at an angle often reflects the sound away -> "no echo" (-1). If we were
-    // already close to something a moment ago, treat a sudden -1 as "still blocked", not "clear".
-    if (d < 0 && lastValidDist >= 2 && lastValidDist < 40 && now - lastValidAt < 500) d = lastValidDist;
-    if (d >= 2) { lastValidDist = d; lastValidAt = now; }
-    lastDist = d;
-    obstacleHits = (fwd && driveObstacle(lastDist)) ? obstacleHits + 1 : 0;
-    if (obstacleHits >= 2) { obstacleHits = 0; endDrive("STOP obstacle " + String(lastDist) + "cm"); return; }
+    if (angle == 90) {
+      // A wall approached at an angle often reflects the sound away -> "no echo" (-1). If we were
+      // already close to something a moment ago, treat a sudden -1 as "still blocked", not "clear".
+      if (d < 0 && lastValidDist >= 2 && lastValidDist < 40 && now - lastValidAt < 600) d = lastValidDist;
+      if (d >= 2) { lastValidDist = d; lastValidAt = now; }
+      lastDist = d;
+      obstacleHits = (fwd && driveObstacle(lastDist)) ? obstacleHits + 1 : 0;
+      if (obstacleHits >= (sweepOn ? 1 : 2)) { obstacleHits = 0; endDrive("STOP obstacle " + String(lastDist) + "cm"); return; }
+    } else {
+      if (angle > 90) distL = d; else distR = d;
+      if (fwd && d >= 2 && d < SIDE_STOP_CM) { endDrive(String("STOP side ") + (angle > 90 ? "L " : "R ") + String(d) + "cm"); return; }
+    }
+    if (sweepOn) {
+      sweepIdx = (sweepIdx + 1) % 4;
+      lookTo(SWEEP[sweepIdx]);
+      headDetachAt = 0;                              // keep the servo powered while sweeping
+    }
   }
   setWheel(L_DIR, L_PWM, wL);
   setWheel(R_DIR, R_PWM, wR);
@@ -246,6 +267,7 @@ void watchLift() {
 }
 
 void doScan() {
+  if (driveMode) endDrive("");
   stopAll();
   const int angles[5] = {150, 120, 90, 60, 30};
   String out = "SCAN";
@@ -281,6 +303,7 @@ void handle(String c) {
     case 'W': startDrive(c.substring(1)); break;
     case 'V': speedPct = constrain(v, 20, 100); reply("OK V" + String(speedPct)); break;
     case 'H': lookTo(constrain(v, 0, 180)); reply("OK H" + String(constrain(v, 0, 180))); break;
+    case 'Q': sweepOn = (v != 0); if (!sweepOn) lookTo(90); reply(String("OK Q") + (sweepOn ? "1" : "0")); break;
     case 'Y':
       headCenter = constrain(headCenter + v, 40, 140);
       EEPROM.update(EE_HEAD, headCenter);
@@ -298,7 +321,7 @@ void handle(String c) {
             " dist=" + String(readDistance()));
       break;
     case '?':
-      reply(String("STATUS v2.5 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) + " head=" + String(headCenter) +
+      reply(String("STATUS v2.6 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) + " head=" + String(headCenter) +
             " dist=" + String(readDistance()) + " edge=" + (edgeSide().length() ? edgeSide() : "none") +
             " guard=" + (edgeGuard ? "1" : "0"));
       break;
@@ -326,7 +349,7 @@ void setup() {
   lookTo(90);
   Serial.begin(9600);
   bt.begin(9600);
-  reply("CLAUDEBOT v2.5 ready");
+  reply("CLAUDEBOT v2.6 ready");
 }
 
 void loop() {

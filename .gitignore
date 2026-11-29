@@ -11,3 +11,4 @@ secret/
 laptop/robot_log/
 __pycache__/
 app/src/main/assets/*.tflite
+laptop/memory/map.json

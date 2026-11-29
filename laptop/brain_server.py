@@ -65,6 +65,90 @@ def lan_ip() -> str:
         return "127.0.0.1"
 
 
+class HouseMap:
+    """Rough map from dead reckoning: obstacle cells (10 cm), the path driven, named places. Saved in memory/map.json."""
+    CELL = 10
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.obstacles: dict[str, int] = {}
+        self.trail: list[list[int]] = []
+        self.pose = [0, 0, 0]
+        self.places: dict[str, list[int]] = {}
+        self.dirty = False
+        self.saved_at = 0.0
+        if path.exists():
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+                self.obstacles = d.get("obstacles", {})
+                self.trail = d.get("trail", [])
+                self.pose = d.get("pose", [0, 0, 0])
+                self.places = d.get("places", {})
+            except Exception:
+                pass
+
+    def add(self, m: dict):
+        self.pose = [int(m.get("x", 0)), int(m.get("y", 0)), int(m.get("theta", 0))]
+        last = self.trail[-1] if self.trail else None
+        if not last or abs(last[0] - self.pose[0]) + abs(last[1] - self.pose[1]) >= 8:
+            self.trail.append(self.pose[:2])
+            self.trail = self.trail[-3000:]
+        for x, y in m.get("hits", []):
+            k = f"{int(x) // self.CELL},{int(y) // self.CELL}"
+            self.obstacles[k] = min(self.obstacles.get(k, 0) + 1, 50)
+        self.dirty = True
+        if time.time() - self.saved_at > 10:
+            self.save()
+
+    def save(self):
+        if not self.dirty:
+            return
+        try:
+            self.path.write_text(json.dumps({"obstacles": self.obstacles, "trail": self.trail, "pose": self.pose,
+                                             "places": self.places}), encoding="utf-8")
+            self.dirty = False
+            self.saved_at = time.time()
+        except Exception:
+            pass
+
+    def reset(self):
+        self.obstacles, self.trail, self.pose, self.places = {}, [], [0, 0, 0], {}
+        self.dirty = True
+        self.save()
+
+    def as_json(self) -> dict:
+        return {"cell": self.CELL, "obstacles": [[*map(int, k.split(",")), v] for k, v in self.obstacles.items() if v >= 2],
+                "trail": self.trail[-1500:], "pose": self.pose, "places": self.places}
+
+    def ascii(self, cols: int = 48, rows: int = 24) -> str:
+        """Coarse top-down picture for Claude: # wall, . driven, R robot, letters = places."""
+        pts = [tuple(map(int, k.split(","))) for k, v in self.obstacles.items() if v >= 2]
+        trail = [(x // self.CELL, y // self.CELL) for x, y in self.trail]
+        allp = pts + trail + [(self.pose[0] // self.CELL, self.pose[1] // self.CELL)]
+        if not allp:
+            return "(map is empty - roam around to build it)"
+        xs = [p[0] for p in allp]; ys = [p[1] for p in allp]
+        minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+        sx = max(1, -(-(maxx - minx + 1) // cols)); sy = max(1, -(-(maxy - miny + 1) // rows))
+        sc = max(sx, sy)
+        w = (maxx - minx) // sc + 1; h = (maxy - miny) // sc + 1
+        grid = [[" "] * w for _ in range(h)]
+        def put(x, y, ch):
+            gx, gy = (x - minx) // sc, (maxy - y) // sc
+            if 0 <= gx < w and 0 <= gy < h:
+                grid[gy][gx] = ch
+        for x, y in trail: put(x, y, ".")
+        for x, y in pts: put(x, y, "#")
+        legend = []
+        for i, (name, (px, py)) in enumerate(self.places.items()):
+            ch = chr(ord("A") + i % 26)
+            put(px // self.CELL, py // self.CELL, ch)
+            legend.append(f"{ch}={name}")
+        put(self.pose[0] // self.CELL, self.pose[1] // self.CELL, "R")
+        scale = f"1 char = {sc * self.CELL} cm, north/up = the direction I faced when the map started"
+        return "\n".join("".join(r) for r in grid) + f"\n{scale}\nR=me now (heading {self.pose[2]} deg)  " + "  ".join(legend)
+
+
 class Hub:
     """Connects the phone (robot body) with Claude's tools."""
 
@@ -85,6 +169,9 @@ class Hub:
         self.started = time.time()
         self.brain_polling_since = 0.0                # when Claude last called wait_for_event
         self.live_wanted = False                      # live camera on the dashboard
+        self.attention = cfg.get("attention", "normal")   # how often Claude looks: low / normal / high
+        self.mode = "off"
+        self.map = HouseMap(MEM / "map.json")
         self.frame: bytes | None = None
         self.frame_at = 0.0
 
@@ -120,8 +207,7 @@ class Hub:
                     self.phone_info.update(msg)
                     log(f"phone connected (app v{msg.get('version')})")
                     await self.event({"type": "phone_connected", "app_version": msg.get("version")})
-                    if self.live_wanted:
-                        await self.to_phone({"type": "live", "enabled": True})
+                    await self.update_streaming()
                 elif t == "frame":
                     try:
                         self.frame = base64.b64decode(msg.get("jpeg", ""))
@@ -149,8 +235,15 @@ class Hub:
                     self.heard_at = time.time()
                     self.note("heard", f"{msg.get('text', '')}   (ears {msg.get('ear_ms', '?')} ms, {msg.get('engine', '')})")
                     await self.event(msg)
+                elif t == "map":
+                    self.map.add(msg)
+                    self.mode = msg.get("mode", self.mode)
                 elif t == "mode_event":
                     self.phone_info["mode"] = msg.get("mode")
+                    self.mode = msg.get("mode", "off")
+                    # low attention: only tell Claude what really matters
+                    if self.attention == "low" and msg.get("state") in ("pause", "person", "found", "near", "lost"):
+                        continue
                     await self.event({"type": "mode", "mode": msg.get("mode"), "state": msg.get("state"),
                                       "detail": msg.get("detail", "")})
                 elif t == "telemetry":
@@ -172,6 +265,29 @@ class Hub:
                 self.phone = None
                 log("phone disconnected")
                 await self.event({"type": "phone_disconnected"})
+
+    async def update_streaming(self):
+        """Phone streams camera frames when the dashboard live view is on, or attention is high (instant looks)."""
+        want = self.live_wanted or self.attention == "high"
+        fps = 4 if self.live_wanted else 1
+        await self.to_phone({"type": "live", "enabled": want, "fps": fps})
+        if not want:
+            self.frame = None
+
+    def fresh_frame(self, max_age: float = 2.5) -> bytes | None:
+        return self.frame if self.frame and time.time() - self.frame_at < max_age else None
+
+    async def glance_loop(self):
+        """High attention: give Claude a regular look through the camera."""
+        last = 0.0
+        while True:
+            await asyncio.sleep(2)
+            if self.attention != "high" or self.phone is None:
+                continue
+            gap = 10 if self.mode != "off" else 45
+            if time.time() - last >= gap:
+                last = time.time()
+                await self.event({"type": "glance", "mode": self.mode})
 
     async def to_phone(self, obj: dict) -> bool:
         ws = self.phone
@@ -245,6 +361,7 @@ async def lifespan(_server):
             (LOGS / "address.txt").write_text(f"ws://{lan_ip()}:{WS_PORT}\n", encoding="utf-8")
             start_discovery()
             start_dashboard()
+            asyncio.get_running_loop().create_task(hub.glance_loop())
             yield {}
     except OSError as e:
         log(f"could not open port {WS_PORT} ({e}) - is another brain_server already running?")
@@ -295,6 +412,7 @@ def dashboard_state() -> dict:
         "memory": sorted(p.name for p in MEM.iterdir() if p.is_file()),
         "has_photo": (LOGS / "last_look.jpg").exists(),
         "live": hub.live_wanted,
+        "attention": hub.attention,
         "frame_age": round(time.time() - hub.frame_at, 1) if hub.frame else None,
     }
 
@@ -330,10 +448,26 @@ async def dashboard_action(a: dict) -> str:
         return "ok" if data else f"failed: {err}"
     if kind == "live":
         hub.live_wanted = bool(a.get("enabled"))
-        if not hub.live_wanted:
-            hub.frame = None
-        ok = await hub.to_phone({"type": "live", "enabled": hub.live_wanted, "fps": int(a.get("fps", 4))})
-        return ("live camera " + ("on" if hub.live_wanted else "off")) if ok else "phone not connected"
+        await hub.update_streaming()
+        return ("live camera " + ("on" if hub.live_wanted else "off")) if hub.phone else "phone not connected"
+    if kind == "attention":
+        lvl = a.get("level", "normal")
+        if lvl not in ("low", "normal", "high"):
+            return "bad level"
+        hub.attention = lvl
+        cfg["attention"] = lvl
+        try:
+            (HERE / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        await hub.update_streaming()
+        await hub.event({"type": "attention", "level": lvl})
+        hub.note("event", f"(dashboard) Claude attention -> {lvl}")
+        return f"attention {lvl}"
+    if kind == "map_reset":
+        hub.map.reset()
+        await hub.to_phone({"type": "map_reset"})
+        return "map cleared"
     if kind == "mode":
         ok = await hub.to_phone({"type": "mode", "mode": a.get("mode", "off")})
         hub.note("event", f"(dashboard) mode -> {a.get('mode', 'off')}")
@@ -371,6 +505,8 @@ class DashHandler(BaseHTTPRequestHandler):
             self._send(200, f.read_bytes() if f.exists() else b"dashboard.html missing", "text/html; charset=utf-8")
         elif u.path == "/api/state":
             self._send(200, json.dumps(dashboard_state(), ensure_ascii=False).encode())
+        elif u.path == "/api/map":
+            self._send(200, json.dumps(hub.map.as_json()).encode())
         elif u.path == "/api/live.jpg":
             f = hub.frame
             self._send(200, f, "image/jpeg") if f else self._send(404, b"{}")
@@ -424,13 +560,19 @@ mcp = FastMCP(
 
 # ---------------------------------------------------------------- senses / events
 
+LOOK_EVENTS = {"glance", "pause", "person", "stuck", "lost", "edge"}
+
+
 @mcp.tool()
-async def wait_for_event(timeout_seconds: int = 240) -> str:
+async def wait_for_event(timeout_seconds: int = 240):
     """
     Block until something happens to the robot, then return all new events as JSON.
     Event types: heard {text, lang} (someone spoke), typed {text} (Akshat typed on the laptop),
-    touch (screen petted), idle {seconds} (nobody around for a while, face went sleepy),
-    robot {line} (unexpected robot message, e.g. 'STOP obstacle'), phone_connected, phone_disconnected.
+    touch {taps}, idle {seconds}, robot {line} (e.g. 'STOP obstacle'), mode {mode, state, detail}
+    (follow/roam autopilot news), glance (high attention: have a look), attention {level},
+    phone_connected, phone_disconnected.
+    When attention is high and a camera frame is available, a picture from the robot's eyes is attached to
+    glance/pause/person/stuck/lost/edge events - no need to call look().
     Returns {"events": []} if nothing happened before the timeout - just call it again.
     """
     timeout = max(5, min(int(timeout_seconds), 600))
@@ -443,7 +585,14 @@ async def wait_for_event(timeout_seconds: int = 240) -> str:
     except asyncio.TimeoutError:
         pass
     hub.brain_polling_since = 0.0
-    return json.dumps({"events": events, "phone_connected": hub.phone is not None}, ensure_ascii=False)
+    text = json.dumps({"events": events, "phone_connected": hub.phone is not None,
+                       "attention": hub.attention, "mode": hub.mode}, ensure_ascii=False)
+    kinds = {e.get("type") for e in events} | {e.get("state") for e in events if e.get("type") == "mode"}
+    frame = hub.fresh_frame() if hub.attention == "high" and kinds & LOOK_EVENTS else None
+    if frame:
+        (LOGS / "last_look.jpg").write_bytes(frame)
+        return [text, Image(data=frame, format="jpeg")]
+    return text
 
 
 @mcp.tool()
@@ -603,6 +752,35 @@ async def roam(on: bool = True) -> str:
     """
     ok = await hub.to_phone({"type": "mode", "mode": "roam" if on else "off"})
     return ("roaming" if on else "stopped roaming") if ok else "phone not connected"
+
+
+@mcp.tool()
+async def roam_hint(direction: str) -> str:
+    """While roaming: steer the exploration. direction = left, right or back (e.g. you saw a doorway on the left)."""
+    if direction not in ("left", "right", "back"):
+        return "direction must be left, right or back"
+    ok = await hub.to_phone({"type": "roam_hint", "direction": direction})
+    return "ok" if ok else "phone not connected"
+
+
+@mcp.tool()
+async def house_map() -> str:
+    """
+    See the rough map built while moving: a top-down text picture (# = obstacle seen, . = where I drove,
+    R = me, letters = places I named). Positions come from wheel timing, so they drift over time.
+    """
+    m = hub.map
+    return (f"position x={m.pose[0]}cm y={m.pose[1]}cm heading={m.pose[2]}deg, "
+            f"{len(m.obstacles)} obstacle cells, {len(m.trail)} trail points\n" + m.ascii())
+
+
+@mcp.tool()
+async def label_place(name: str) -> str:
+    """Name the place where I am right now on the map, e.g. 'kitchen door', 'Akshat's desk', 'sofa'."""
+    hub.map.places[name.strip()[:40]] = hub.map.pose[:2]
+    hub.map.dirty = True
+    hub.map.save()
+    return f"labelled '{name}' at x={hub.map.pose[0]} y={hub.map.pose[1]}"
 
 
 @mcp.tool()

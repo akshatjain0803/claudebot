@@ -94,6 +94,14 @@
     <div class="bars" id="bars"></div>
     <div class="hint">Green &lt; 3 s · amber 3–5 s · red &gt; 5 s. Measured from when you stop talking to the first reply.</div>
 
+    <h2 style="margin-top:18px">How often Claude looks</h2>
+    <div class="row" id="attRow">
+      <button data-l="low" onclick="setAtt('low')">🙈 Low</button>
+      <button data-l="normal" onclick="setAtt('normal')">👀 Normal</button>
+      <button data-l="high" onclick="setAtt('high')">🔍 High</button>
+    </div>
+    <div class="hint" id="attHint"></div>
+
     <h2 style="margin-top:18px">Modes</h2>
     <div class="row">
       <button id="mFollow" onclick="act({kind:'mode',mode:'follow'})">🚶 Follow me</button>
@@ -151,6 +159,15 @@
       <span class="hint" style="margin:0" id="camHint">Last photo Claude saw</span>
     </div>
     <img id="photo" alt="">
+  </section>
+
+  <section class="card span8">
+    <h2>House map <span class="hint" style="text-transform:none;letter-spacing:0">— rough, from wheel timing; drifts over time</span></h2>
+    <canvas id="map" width="900" height="420" style="width:100%;background:#0f1218;border:1px solid var(--line);border-radius:10px"></canvas>
+    <div class="row" style="margin-top:8px">
+      <span class="hint" style="margin:0">● robot · <span style="color:#ffb454">■</span> obstacles · <span style="color:#6cb6ff">—</span> path driven · labels = places Claude named</span>
+      <button style="margin-left:auto" onclick="if(confirm('Clear the whole map?')) act({kind:'map_reset'})">Reset map</button>
+    </div>
   </section>
 
   <section class="card span4">
@@ -211,6 +228,43 @@ function parseSens(line){
 }
 
 let lastFeed = "", micOn = true, guardOn = true;
+const setAtt = l => act({kind:"attention", level:l});
+
+// ---- house map
+async function drawMap(){
+  try{
+    const m = await (await fetch("/api/map")).json();
+    const c = $("map"), g = c.getContext("2d"), W = c.width, H = c.height, cell = m.cell;
+    g.clearRect(0,0,W,H);
+    const pts = m.obstacles.map(o => [o[0]*cell+cell/2, o[1]*cell+cell/2, o[2]]);
+    const all = pts.map(p=>[p[0],p[1]]).concat(m.trail, [m.pose.slice(0,2)], Object.values(m.places));
+    let minx=Math.min(...all.map(p=>p[0]))-40, maxx=Math.max(...all.map(p=>p[0]))+40;
+    let miny=Math.min(...all.map(p=>p[1]))-40, maxy=Math.max(...all.map(p=>p[1]))+40;
+    const sc = Math.min(W/(maxx-minx), H/(maxy-miny), 3);
+    const ox = (W - (maxx-minx)*sc)/2, oy = (H - (maxy-miny)*sc)/2;
+    const X = x => ox + (x-minx)*sc, Y = y => H - (oy + (y-miny)*sc);
+    // 1 m grid
+    g.strokeStyle = "#1c2029"; g.lineWidth = 1;
+    for(let gx=Math.ceil(minx/100)*100; gx<maxx; gx+=100){ g.beginPath(); g.moveTo(X(gx),0); g.lineTo(X(gx),H); g.stroke(); }
+    for(let gy=Math.ceil(miny/100)*100; gy<maxy; gy+=100){ g.beginPath(); g.moveTo(0,Y(gy)); g.lineTo(W,Y(gy)); g.stroke(); }
+    // path
+    g.strokeStyle = "#6cb6ff88"; g.lineWidth = 2; g.beginPath();
+    m.trail.forEach((p,i)=> i ? g.lineTo(X(p[0]),Y(p[1])) : g.moveTo(X(p[0]),Y(p[1]))); g.stroke();
+    // obstacles
+    const s2 = Math.max(2, cell*sc);
+    pts.forEach(p => { g.fillStyle = `rgba(255,180,84,${Math.min(1, .25+p[2]/8)})`; g.fillRect(X(p[0])-s2/2, Y(p[1])-s2/2, s2, s2); });
+    // places
+    g.font = "12px system-ui"; g.fillStyle = "#ff8fc7";
+    Object.entries(m.places).forEach(([n,p]) => { g.beginPath(); g.arc(X(p[0]),Y(p[1]),4,0,7); g.fill(); g.fillText(n, X(p[0])+6, Y(p[1])-6); });
+    // robot
+    const [rx,ry,rt] = m.pose, a = rt*Math.PI/180;
+    g.fillStyle = "#5fd38d"; g.beginPath(); g.arc(X(rx),Y(ry),7,0,7); g.fill();
+    g.strokeStyle = "#5fd38d"; g.lineWidth = 3; g.beginPath(); g.moveTo(X(rx),Y(ry)); g.lineTo(X(rx)+Math.cos(a)*18, Y(ry)-Math.sin(a)*18); g.stroke();
+    g.fillStyle = "#8b90a0"; g.fillText("grid = 1 m", 8, H-8);
+  }catch(e){}
+  setTimeout(drawMap, 1500);
+}
+drawMap();
 async function toggleGuard(){
   if (guardOn && !confirm("Turn the edge guard OFF? Only do this in rooms without stairs or tables to fall from.")) return;
   const r = await raw(guardOn ? "G0" : "G1");
@@ -241,11 +295,19 @@ async function poll(){
     $("mRoam").className = mode.startsWith("roam") ? "primary" : "";
     if (document.activeElement !== $("flip")) $("flip").checked = !!pi.follow_flip;
     if (s.sensors && s.sensors.startsWith("T ")) {
-      const p = s.sensors.split(" "); const d = +p[1];
-      $("sDist").textContent = d < 0 ? "clear" : d + " cm";
-      $("sL").textContent = p[2] && p[2][0]==="1" ? "floor ✓" : "EDGE ⚠";
-      $("sR").textContent = p[2] && p[2][1]==="1" ? "floor ✓" : "EDGE ⚠";
+      const p = s.sensors.split(" "); const cm = v => (+v < 0 ? "clear" : v + " cm");
+      const fl = p.length >= 5 ? p[4] : p[2];
+      $("sDist").textContent = cm(p[1]) + (p.length >= 5 ? `  (L ${cm(p[2])} · R ${cm(p[3])})` : "");
+      $("sL").textContent = fl && fl[0]==="1" ? "floor ✓" : "EDGE ⚠";
+      $("sR").textContent = fl && fl[1]==="1" ? "floor ✓" : "EDGE ⚠";
     }
+    const att = s.attention || "normal";
+    document.querySelectorAll("#attRow button").forEach(b => b.className = b.dataset.l === att ? "primary" : "");
+    $("attHint").textContent = {
+      low: "Claude only reacts to talking and big moments. Uses the least of your Claude usage.",
+      normal: "Claude reacts to events and looks when it decides to.",
+      high: "Claude gets a camera picture every ~10 s while moving (45 s when still) and steers exploring. Uses much more Claude usage."
+    }[att];
     const key = JSON.stringify(s.feed);
     if(key !== lastFeed){
       lastFeed = key;

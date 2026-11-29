@@ -112,8 +112,11 @@ class BodyController(private val activity: ComponentActivity) {
             drive = { cmd -> bt.send(cmd) },
             onEvent = { st, detail -> onAutopilotEvent(st, detail) },
             onFace = { e -> if (!state.value.speaking) setEmotion(e) },
+            onMap = { o -> send(o.put("type", "map")) },
         ).apply {
             flip = prefs.getBoolean("follow_flip", false)
+            cmPerSecPerPct = prefs.getFloat("cm_per_pct", 0.5f)
+            degPerSecPerPct = prefs.getFloat("deg_per_pct", 2.1f)
             speed = prefs.getInt("follow_speed", 65)
         }
 
@@ -177,8 +180,12 @@ class BodyController(private val activity: ComponentActivity) {
             }
             "mic" -> setMic(m.optBoolean("enabled", true))
             "mode" -> setMode(m.optString("mode", "off"))
+            "roam_hint" -> autopilot.hint = m.optString("direction").ifBlank { null }
+            "map_reset" -> autopilot.resetMap()
             "follow_settings" -> {
                 if (m.has("flip")) { autopilot.flip = m.optBoolean("flip"); prefs.edit().putBoolean("follow_flip", autopilot.flip).apply() }
+                if (m.has("cm_per_pct")) { autopilot.cmPerSecPerPct = m.optDouble("cm_per_pct").toFloat(); prefs.edit().putFloat("cm_per_pct", autopilot.cmPerSecPerPct).apply() }
+                if (m.has("deg_per_pct")) { autopilot.degPerSecPerPct = m.optDouble("deg_per_pct").toFloat(); prefs.edit().putFloat("deg_per_pct", autopilot.degPerSecPerPct).apply() }
                 if (m.has("speed")) { autopilot.speed = m.optInt("speed", 65).coerceIn(35, 85); prefs.edit().putInt("follow_speed", autopilot.speed).apply() }
                 sendStatus()
             }
