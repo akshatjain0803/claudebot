@@ -52,13 +52,19 @@ class Vision(private val onMirrorLearned: (Boolean) -> Unit) {
         val thr = maxOf(22f, 2.5f * dev + 12f)
 
         // ---- for each column: how many rows up from the bottom still look like floor (1 miss allowed)
+        // Doorways in this house have a dark granite strip across the floor. A thin band like that, with floor again
+        // beyond it, is NOT an obstacle - the robot can drive over it. A doormat or a box is much thicker.
         val horizon = h * 0.5f
+        val strip = maxOf(2, h / 12)                 // up to ~4 rows of "not floor" may be a threshold strip
         val free = FloatArray(w)
         for (x in 0 until w) {
             var rows = 0; var miss = 0
             var y = h - 1
             while (y >= 0) {
-                if (dist(px[y * w + x], rs, gs, bs) < thr) { rows++; miss = 0 } else if (++miss > 1) break
+                if (dist(px[y * w + x], rs, gs, bs) < thr) {
+                    if (miss > 0) rows += miss       // crossed a thin strip: count it as passable
+                    rows++; miss = 0
+                } else if (++miss > strip) break
                 y--
             }
             free[x] = (rows / horizon).coerceIn(0f, 1f)

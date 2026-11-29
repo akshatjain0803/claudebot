@@ -12,3 +12,5 @@ laptop/robot_log/
 __pycache__/
 app/src/main/assets/*.tflite
 laptop/memory/map.json
+laptop/house_layout.svg
+laptop/memory/house.md

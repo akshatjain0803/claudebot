@@ -154,7 +154,7 @@
       <button onclick="raw('?')">Status</button>
     </div>
     <div class="row" style="margin-top:8px">
-      <button onclick="if(confirm('Turn the edge guard OFF? Only do this on a dark floor (black marble) with no stairs or table edges nearby. It turns back on when the robot restarts.')) raw('G0')">Edge guard off (dark floor)</button>
+      <button onclick="if(confirm('Turn the edge guard OFF? Only do this on a dark floor (black marble) with no stairs or table edges nearby. It stays off until you turn it back on.')) raw('G0')">Edge guard off (no stairs here)</button>
       <button onclick="raw('G1')">Edge guard on</button>
     </div>
     <div class="row" style="margin-top:8px">
@@ -193,6 +193,11 @@
       <span class="hint" style="margin:0">Seen from above. <span style="color:#5fd38d">●→</span> robot and the way it faces · <span style="color:#ffb454">■</span> something the distance sensor hit (brighter = seen more often) · <span style="color:#6cb6ff">—</span> where it drove · pink = named places · grid squares = 1 m</span>
       <button style="margin-left:auto" onclick="if(confirm('Clear the whole map?')) act({kind:'map_reset'})">Reset map</button>
     </div>
+  </section>
+
+  <section class="card span12">
+    <h2>Home layout <span class="hint" style="text-transform:none;letter-spacing:0">— sketch from your walkthrough video</span></h2>
+    <img src="/api/layout.svg" alt="home layout" style="width:100%;max-height:520px;object-fit:contain;border-radius:10px">
   </section>
 
   <section class="card span4">

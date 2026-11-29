@@ -93,6 +93,12 @@ class HouseMap:
         if not last or abs(last[0] - self.pose[0]) + abs(last[1] - self.pose[1]) >= 8:
             self.trail.append(self.pose[:2])
             self.trail = self.trail[-3000:]
+        # the robot just drove here, so this spot is free now: chairs, bags and shoes get moved around the house,
+        # and old sightings of them must not stay on the map as walls
+        cx0, cy0 = self.pose[0] // self.CELL, self.pose[1] // self.CELL
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                self.obstacles.pop(f"{cx0 + dx},{cy0 + dy}", None)
         for x, y in m.get("hits", []):
             k = f"{int(x) // self.CELL},{int(y) // self.CELL}"
             self.obstacles[k] = min(self.obstacles.get(k, 0) + 1, 50)
@@ -532,6 +538,9 @@ class DashHandler(BaseHTTPRequestHandler):
             self._send(200, f.read_bytes() if f.exists() else b"dashboard.html missing", "text/html; charset=utf-8")
         elif u.path == "/api/state":
             self._send(200, json.dumps(dashboard_state(), ensure_ascii=False).encode())
+        elif u.path == "/api/layout.svg":
+            f = HERE / "house_layout.svg"
+            self._send(200, f.read_bytes(), "image/svg+xml") if f.exists() else self._send(404, b"{}")
         elif u.path == "/api/map":
             self._send(200, json.dumps(hub.map.as_json()).encode())
         elif u.path == "/api/live.jpg":
