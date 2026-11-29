@@ -29,7 +29,7 @@ import java.util.Locale
  */
 class Voice(
     private val ctx: Context,
-    private val onHeard: (text: String, lang: String, earMs: Long) -> Unit,
+    private val onHeard: (text: String, lang: String, earMs: Long, loudDb: Float) -> Unit,
     private val onPartial: (text: String) -> Unit,
     private val onUserStoppedTalking: () -> Unit,
     private val onSpokenDone: () -> Unit,
@@ -48,6 +48,9 @@ class Voice(
     private var speechEndedAt = 0L
     private var lastCallbackAt = SystemClock.elapsedRealtime()
     private var busy = false
+    private var peakRms = -100f
+    @Volatile private var noiseRms = 0f
+    private var inSpeech = false
 
     var useOnDevice = true          // switched off automatically if the offline model can't do the language
     var listenLang = "en-IN"
@@ -113,7 +116,7 @@ class Voice(
         main.removeCallbacks(earlyFinish)
         main.removeCallbacks(stablePartial)
         val earMs = if (speechEndedAt > 0) SystemClock.elapsedRealtime() - speechEndedAt else 0
-        onHeard(t, listenLang, earMs)
+        onHeard(t, listenLang, earMs, if (peakRms < -50f) 99f else peakRms - noiseRms)   // no level data: let it through
     }
 
     // Sent shortly after end of speech if the final result is slow.
@@ -135,10 +138,17 @@ class Voice(
         override fun onReadyForSpeech(params: Bundle?) {
             lastCallbackAt = SystemClock.elapsedRealtime()
             partial = ""; delivered = false; speechEndedAt = 0
+            peakRms = -100f; inSpeech = false
             onListeningChanged(true)
         }
-        override fun onBeginningOfSpeech() { lastCallbackAt = SystemClock.elapsedRealtime() }
-        override fun onRmsChanged(rmsdB: Float) { lastCallbackAt = SystemClock.elapsedRealtime() }
+        override fun onBeginningOfSpeech() { lastCallbackAt = SystemClock.elapsedRealtime(); inSpeech = true }
+        override fun onRmsChanged(rmsdB: Float) {
+            lastCallbackAt = SystemClock.elapsedRealtime()
+            // loudness: room noise (between utterances) vs. the loudest moment of this utterance.
+            // Someone talking TO the robot, close by, is much louder than people chatting across the room.
+            if (!inSpeech) noiseRms = noiseRms * 0.95f + rmsdB * 0.05f
+            if (rmsdB > peakRms) peakRms = rmsdB
+        }
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {
             lastCallbackAt = SystemClock.elapsedRealtime()

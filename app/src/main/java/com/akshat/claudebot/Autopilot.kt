@@ -45,7 +45,11 @@ class Autopilot(
     private val onFace: (String) -> Unit,
     private val onMap: (JSONObject) -> Unit,                 // pose + new obstacle points, ~1/s
     private val heading: Heading,                            // phone gyroscope: which way we face
+    private val onMirrorLearned: (Boolean) -> Unit = {},     // camera left/right worked out by itself
 ) {
+    /** Camera bumpers (free floor left/centre/right) + automatic mirror detection. */
+    val vision = Vision { m -> flip = m; onMirrorLearned(m) }
+
     private var yaw0 = 0.0                                   // gyro yaw that means theta = 0
     private var yawSet = false
     val usingGyro: Boolean get() = heading.available && heading.fresh
@@ -59,7 +63,8 @@ class Autopilot(
     }
 
     // settings (persisted by BodyController)
-    var flip = false            // swap left/right if the robot turns the wrong way
+    var flip = false            // camera image mirrored (learned automatically by Vision; dashboard can override)
+        set(v) { field = v; vision.mirror = v }
     var speed = 65              // cruise wheel speed %
     var cmPerSecPerPct = 0.5f   // forward speed: cm/s per wheel-% (W60,60 ~ 30 cm/s)
     var degPerSecPerPct = 2.1f  // spin rate: deg/s per wheel-% (W60,-60 ~ 126 deg/s)
@@ -68,7 +73,11 @@ class Autopilot(
     @Volatile var hint: String? = null
 
     // ---- eyes
-    private data class Target(val cx: Float, val h: Float, val at: Long)
+    /** bearing = direction to the person in map/gyro terms (radians, CCW+), so we can still steer to them
+     *  while turning or when a few frames miss them. */
+    private data class Target(val cx: Float, val h: Float, val at: Long, val bearing: Double)
+    private val HFOV = Math.toRadians(68.0)                 // front camera horizontal field of view (landscape)
+    private var frameNo = 0
     @Volatile private var target: Target? = null
     @Volatile var peopleSeen = 0
         private set
@@ -117,7 +126,12 @@ class Autopilot(
         // Head sweep only while roaming. Following steers by the camera, so the ultrasonic head stays
         // pointed ahead, where the walls are (a sweeping head missed walls and made the robot shake).
         drive(if (newMode == "roam") "Q1" else "Q0")
-        camera.addConsumer("autopilot", if (newMode == "follow") 8 else 3) { bmp -> detect(bmp) }
+        camera.addConsumer("autopilot", 8) { bmp ->
+            val th = theta
+            try { vision.process(bmp, th) } catch (_: Throwable) {}
+            frameNo++
+            if (mode == "follow" || frameNo % 3 == 0) detect(bmp, th)     // people: every frame when following
+        }
         if (odoJob == null) odoJob = scope.launch { odometryLoop() }
         job = scope.launch { if (newMode == "follow") followLoop() else roamLoop() }
         onEvent("started", newMode)
@@ -247,7 +261,7 @@ class Autopilot(
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("efficientdet_lite0.tflite").build())
                 .setRunningMode(RunningMode.IMAGE)
                 .setMaxResults(4)
-                .setScoreThreshold(0.35f)
+                .setScoreThreshold(0.28f)          // low camera often sees only legs: accept weaker detections
                 .setCategoryAllowlist(listOf("person"))
                 .build()
             detector = ObjectDetector.createFromOptions(ctx, opts)
@@ -258,7 +272,7 @@ class Autopilot(
         }
     }
 
-    private fun detect(full: Bitmap) {
+    private fun detect(full: Bitmap, thetaAtFrame: Double) {
         val det = detector ?: return
         val scale = 320f / max(full.width, full.height)
         val bmp = if (scale < 1f) Bitmap.createScaledBitmap(full, (full.width * scale).toInt(), (full.height * scale).toInt(), true) else full
@@ -278,21 +292,33 @@ class Autopilot(
         val b = best.boundingBox()
         var cx = b.centerX() / w
         if (flip) cx = 1f - cx
-        target = Target(cx, b.height() / h, SystemClock.elapsedRealtime())
+        // person to the right of centre = clockwise = negative bearing offset
+        val bearing = thetaAtFrame - (cx - 0.5f) * HFOV
+        target = Target(cx, b.height() / h, SystemClock.elapsedRealtime(), bearing)
     }
 
     // ------------------------------------------------------------------ follow
 
+    private fun wrap(a: Double): Double { var x = a; while (x > Math.PI) x -= 2 * Math.PI; while (x < -Math.PI) x += 2 * Math.PI; return x }
+
+    /** Camera bumper steering: steer toward the side with more open floor (+ = right). */
+    private fun visionSteer(gain: Float): Int =
+        if (vision.fresh) ((vision.freeR - vision.freeL) * gain).toInt() else 0
+
     private suspend fun followLoop() {
-        var lostSince = 0L
         var lostTold = false
         var nearTold = false
-        var lastSide = 1
-        var searchTurnUntil = 0L
-        var searchPauseUntil = 0L
+        var searchDir = 1                      // +1 = search by spinning left (CCW)
+        var phaseUntil = 0L
+        var turning = false
         onFace("excited")
         while (scope.isActive && mode == "follow") {
             val now = SystemClock.elapsedRealtime()
+            integrate()
+            val t = target
+            val age = if (t == null) Long.MAX_VALUE else now - t.at
+            val rel = if (t == null) 0.0 else Math.toDegrees(wrap(t.bearing - theta))   // + = person is to my left
+
             val b = bump
             if (b != null) {
                 bump = null
@@ -301,59 +327,55 @@ class Autopilot(
                         onEvent("edge", "stopped at an edge while following")
                         wheels(-45, -45); delay(400); wheels(0, 0); delay(600)
                     }
-                    b.startsWith("side") -> {                                 // brushed something: nudge away
-                        turnInPlace(if (b == "side L") 1 else -1, 55); delay(250)
-                    }
-                    (target?.h ?: 0f) < 0.6f -> {                             // something in the way, not the person
+                    b.startsWith("side") -> { turnInPlace(if (b == "side L") 1 else -1, 55); delay(250) }
+                    // the "obstacle" right in front is most likely the person's legs: just wait for them to move
+                    age < 1500 && abs(rel) < 30 -> { wheels(0, 0); delay(200) }
+                    else -> {                                                // something else in the way: step around it
                         wheels(-50, -50); delay(300)
-                        val side = if ((target?.cx ?: 0.5f) >= 0.5f) 1 else -1
-                        turnInPlace(side, 60); delay(350)
-                        wheels(0, 0); delay(150)                              // no blind lunge forward: the loop re-checks first
+                        turnInPlace(if (vision.freeL > vision.freeR) -1 else 1, 60); delay(300)
+                        wheels(0, 0); delay(150)
                     }
                 }
+                continue
             }
-            val t = target?.takeIf { now - it.at < 700 }
-            if (t != null) {
-                if (lostTold) { onEvent("found", "person in view again"); onFace("happy") }
-                lostSince = 0; lostTold = false
-                val err = t.cx - 0.5f
-                lastSide = if (err >= 0) 1 else -1
-                val close = t.h > 0.82f || (ahead in 2..45)
-                if (close) {
-                    if (!nearTold) { onEvent("near", "person is close - waiting"); onFace("love"); nearTold = true }
-                    if (abs(err) > 0.18f) turnInPlace(lastSide, 40) else wheels(0, 0)
-                } else {
-                    if (nearTold && t.h < 0.7f) nearTold = false
-                    if (abs(err) > 0.28f) {
-                        turnInPlace(lastSide, 60)
-                    } else {
+
+            if (age < 4000 && t != null) {
+                // seen in the last 4 s: steer to where they are (gyro keeps the direction right while we turn)
+                if (lostTold && age < 700) { onEvent("found", "person in view again"); onFace("happy"); lostTold = false }
+                searchDir = if (rel >= 0) 1 else -1
+                val close = age < 1000 && (t.h > 0.8f || (ahead in 2..45 && abs(rel) < 20))
+                when {
+                    close -> {
+                        if (!nearTold) { onEvent("near", "person is close - waiting"); onFace("love"); nearTold = true }
+                        if (abs(rel) > 15) turnInPlace(if (rel > 0) -1 else 1, 40) else wheels(0, 0)
+                    }
+                    abs(rel) > 28 -> {                                       // they're off to the side: turn toward them
+                        turnInPlace(if (rel > 0) -1 else 1, if (abs(rel) > 60) 60 else 48)
+                    }
+                    age > 1200 -> wheels(0, 0)                              // facing where they were, but not seeing them: look
+                    else -> {
+                        if (nearTold && t.h < 0.65f) nearTold = false
                         var fwd = when {
                             t.h < 0.35f -> speed + 10
                             t.h < 0.6f -> speed
                             else -> speed - 10
                         }.coerceAtMost(MAX_FWD)
-                        if (ahead in 2..80 || !aheadFresh(now)) fwd = min(fwd, speed - 15)   // something ahead, or no fresh reading
-                        val turn = (err * 90).toInt() + sideAvoid()
+                        if (ahead in 2..80 || !aheadFresh(now)) fwd = min(fwd, speed - 15)
+                        if (vision.fresh && vision.freeC < 0.3f) fwd = min(fwd, speed - 15)
+                        val turn = (-rel * 1.6).toInt() + sideAvoid() + visionSteer(20f)
                         wheels(fwd + turn, fwd - turn)
                     }
                 }
             } else {
-                if (lostSince == 0L) lostSince = now
-                val lostFor = now - lostSince
-                if (lostFor > 1500 && !lostTold) { onEvent("lost", "can't see anyone - searching"); onFace("curious"); lostTold = true }
-                if (lostFor < 700) {
-                    wheels(0, 0)
-                } else if (now < searchTurnUntil) {
-                    turnInPlace(lastSide, 45)
-                } else if (now < searchPauseUntil) {
-                    wheels(0, 0)
-                } else {
-                    val slow = lostFor > 20_000
-                    searchTurnUntil = now + if (slow) 350 else 500
-                    searchPauseUntil = searchTurnUntil + if (slow) 1500 else 600
+                // lost for more than 4 s: tell Claude once, then search - turn a bit, hold still to look, repeat
+                if (!lostTold) { onEvent("lost", "can't see anyone - searching"); onFace("curious"); lostTold = true; nearTold = false }
+                if (now >= phaseUntil) {
+                    turning = !turning
+                    phaseUntil = now + if (turning) 450 else 800
                 }
+                if (turning) turnInPlace(-searchDir, 50) else wheels(0, 0)
             }
-            delay(130)
+            delay(110)
         }
     }
 
@@ -366,6 +388,8 @@ class Autopilot(
     }
 
     // ------------------------------------------------------------------ roam
+
+    private var visHits = 0
 
     private suspend fun roamLoop() {
         var nextPause = SystemClock.elapsedRealtime() + Random.nextLong(25_000, 45_000)
@@ -381,7 +405,10 @@ class Autopilot(
                 turnInPlace(if (b == "side L") 1 else -1, 55); delay(300)
                 continue
             }
-            val blocked = b != null || (aheadFresh(now) && ahead in 2..stopCm(speed))
+            // camera bumper: the middle of the view is blocked while a side is clearly open (wall corner, chair leg...)
+            val visBlocked = vision.fresh && vision.freeC < 0.2f && maxOf(vision.freeL, vision.freeR) > 0.45f
+            if (visBlocked) visHits++ else visHits = 0
+            val blocked = b != null || (aheadFresh(now) && ahead in 2..stopCm(speed)) || visHits >= 2
             if (blocked) {
                 blocks.addLast(now)
                 while (blocks.isNotEmpty() && now - blocks.first() > 15_000) blocks.removeFirst()
@@ -394,6 +421,7 @@ class Autopilot(
                 }
                 chooseWayAndTurn()
                 ahead = -1
+                visHits = 0
                 continue
             }
             if (now > nextPause) {
@@ -413,8 +441,9 @@ class Autopilot(
                 else hint = null
             }
             // slow down when something is ahead or the last reading is old (the head was looking sideways / BT lag)
-            val fwd = if (ahead in 2..80 || !aheadFresh(now)) speed - 20 else speed.coerceAtMost(MAX_FWD)
-            val turn = sideAvoid()
+            var fwd = if (ahead in 2..80 || !aheadFresh(now)) speed - 20 else speed.coerceAtMost(MAX_FWD)
+            if (vision.fresh && vision.freeC < 0.4f) fwd = min(fwd, speed - 20)
+            val turn = sideAvoid() + visionSteer(35f)
             wheels(fwd + turn, fwd - turn)
             delay(130)
         }
@@ -528,7 +557,8 @@ class Autopilot(
 
     private fun checksum(s: String): Int { var x = 0; for (c in s) x = x xor c.code; return x and 0xFF }
 
-    fun status(): String = "$mode${if (mode != "off") " people=$peopleSeen ahead=$ahead L=$leftCm R=$rightCm" else ""}"
+    fun status(): String = "$mode${if (mode != "off") " people=$peopleSeen ahead=$ahead L=$leftCm R=$rightCm" +
+        (if (vision.fresh) " floor=%.1f/%.1f/%.1f".format(vision.freeL, vision.freeC, vision.freeR) else "") else ""}"
 
     fun shutdown() {
         stop(silent = true)

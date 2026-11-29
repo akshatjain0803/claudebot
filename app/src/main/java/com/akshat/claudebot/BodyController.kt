@@ -76,7 +76,7 @@ class BodyController(private val activity: ComponentActivity) {
 
         voice = Voice(
             activity,
-            onHeard = { text, lang, earMs -> onHeard(text, lang, earMs) },
+            onHeard = { text, lang, earMs, loud -> onHeard(text, lang, earMs, loud) },
             onPartial = { p -> state.update { it.copy(hearing = p) } },
             onUserStoppedTalking = { onUserStoppedTalking() },
             onSpokenDone = {
@@ -116,6 +116,11 @@ class BodyController(private val activity: ComponentActivity) {
             onFace = { e -> if (!state.value.speaking) setEmotion(e) },
             onMap = { o -> send(o.put("type", "map")) },
             heading = heading,
+            onMirrorLearned = { m ->
+                prefs.edit().putBoolean("follow_flip", m).apply()
+                send(JSONObject().put("type", "robot").put("line", "INFO camera left/right learned: " + (if (m) "mirrored" else "normal")))
+                sendStatus()
+            },
         ).apply {
             flip = prefs.getBoolean("follow_flip", false)
             cmPerSecPerPct = prefs.getFloat("cm_per_pct", 0.5f)
@@ -185,6 +190,7 @@ class BodyController(private val activity: ComponentActivity) {
             "mode" -> setMode(m.optString("mode", "off"))
             "roam_hint" -> autopilot.hint = m.optString("direction").ifBlank { null }
             "map_reset" -> autopilot.resetMap()
+            "ear_gate" -> { earGate = m.optDouble("db", 3.0).toFloat(); sendStatus() }
             "map_pose" -> autopilot.restorePose(m.optDouble("x"), m.optDouble("y"), m.optDouble("theta"))
             "follow_settings" -> {
                 if (m.has("flip")) { autopilot.flip = m.optBoolean("flip"); prefs.edit().putBoolean("follow_flip", autopilot.flip).apply() }
@@ -209,14 +215,26 @@ class BodyController(private val activity: ComponentActivity) {
 
     // ---------------- instincts (instant, no Claude needed) ----------------
 
-    private fun onHeard(text: String, lang: String, earMs: Long) {
+    /** How loud (above room noise, dB) speech must be to count as talking to the robot. Set from the dashboard. */
+    var earGate: Float
+        get() = prefs.getFloat("ear_gate", 3f)
+        set(v) = prefs.edit().putFloat("ear_gate", v).apply()
+
+    private fun onHeard(text: String, lang: String, earMs: Long, loudDb: Float) {
         lastEventAt = System.currentTimeMillis()
+        val quickStop = listOf("stop", "ruko", "रुको", "bas").any { it in text.lowercase() }
+        if (loudDb < earGate && !quickStop) {
+            // too quiet = probably other people talking in the room, not to me. Tell the dashboard, not Claude.
+            state.update { it.copy(hearing = "") }
+            send(JSONObject().put("type", "ignored").put("text", text).put("loud_db", loudDb.toDouble()))
+            return
+        }
         state.update { it.copy(hearing = text) }
         quickCommand(text)
         if (brain.connected) {
             heardAt = System.currentTimeMillis()
             send(JSONObject().put("type", "heard").put("text", text).put("lang", lang)
-                .put("ear_ms", earMs).put("engine", voice.engine))
+                .put("ear_ms", earMs).put("engine", voice.engine).put("loud_db", "%.1f".format(loudDb)))
             waitForReply()
         } else {
             setEmotion("confused")
@@ -408,6 +426,7 @@ class BodyController(private val activity: ComponentActivity) {
                 .put("live", if (::camera.isInitialized) camera.live else false)
                 .put("mic", micOn)
                 .put("phone_battery", phoneBattery())
+                .put("ear_gate", earGate.toDouble())
                 .put("gyro", if (::autopilot.isInitialized) autopilot.usingGyro else false)
                 .put("mode", if (::autopilot.isInitialized) autopilot.status() else "off")
                 .put("follow_flip", if (::autopilot.isInitialized) autopilot.flip else false)

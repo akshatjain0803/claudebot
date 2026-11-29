@@ -236,8 +236,10 @@ class Hub:
                 elif t == "heard":
                     diary("heard", msg.get("text", ""))
                     self.heard_at = time.time()
-                    self.note("heard", f"{msg.get('text', '')}   (ears {msg.get('ear_ms', '?')} ms, {msg.get('engine', '')})")
+                    self.note("heard", f"{msg.get('text', '')}   (loudness {msg.get('loud_db', '?')} dB, ears {msg.get('ear_ms', '?')} ms)")
                     await self.event(msg)
+                elif t == "ignored":
+                    self.note("ignored", f"{msg.get('text', '')}   (too quiet: {msg.get('loud_db', 0):.1f} dB - background talk?)")
                 elif t == "map":
                     self.map.add(msg)
                     self.mode = msg.get("mode", self.mode)
@@ -467,6 +469,9 @@ async def dashboard_action(a: dict) -> str:
         await hub.event({"type": "attention", "level": lvl})
         hub.note("event", f"(dashboard) Claude attention -> {lvl}")
         return f"attention {lvl}"
+    if kind == "ear_gate":
+        ok = await hub.to_phone({"type": "ear_gate", "db": float(a.get("db", 3))})
+        return f"ears: only speech louder than {a.get('db')} dB above room noise" if ok else "phone not connected"
     if kind == "map_reset":
         hub.map.reset()
         await hub.to_phone({"type": "map_reset"})

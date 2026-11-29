@@ -35,6 +35,7 @@
   .msg small{display:block;color:var(--dim);font-size:10.5px;margin-bottom:1px}
   .heard,.typed{align-self:flex-end;background:#20324a;border-bottom-right-radius:4px}
   .said{align-self:flex-start;background:#3a2b17;border-bottom-left-radius:4px}
+  .ignored{align-self:flex-end;background:transparent;color:#5d6273;font-size:12px;font-style:italic}
   .event,.timing{align-self:center;background:transparent;color:var(--dim);font-size:12px;padding:2px}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   input[type=text],select{background:#0f1218;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:9px 11px;font:inherit;flex:1;min-width:0}
@@ -73,7 +74,7 @@
       <div class="stat"><div class="k">Brain (Claude)</div><div class="v"><span class="dot" id="dClaude"></span><span id="sClaude">—</span></div></div>
       <div class="stat"><div class="k">Phone (face · voice)</div><div class="v"><span class="dot" id="dPhone"></span><span id="sPhone">—</span></div></div>
       <div class="stat"><div class="k">Body (Bluetooth)</div><div class="v"><span class="dot" id="dBt"></span><span id="sBt">—</span></div></div>
-      <div class="stat"><div class="k">Ears <button id="micBtn" style="padding:1px 8px;font-size:11px;margin-left:6px" onclick="toggleMic()">mute</button></div><div class="v" id="sEars">—</div></div>
+      <div class="stat"><div class="k">Ears <select id="earSel" title="Which voices count as talking to the robot" onchange="act({kind:'ear_gate',db:+this.value})" style="padding:1px 4px;font-size:11px;flex:0 0 auto"><option value="0">everyone</option><option value="3">normal</option><option value="6">close only</option></select> <button id="micBtn" style="padding:1px 8px;font-size:11px;margin-left:6px" onclick="toggleMic()">mute</button></div><div class="v" id="sEars">—</div></div>
       <div class="stat"><div class="k">Avg reply time</div><div class="v" id="sLat">—</div></div>
       <div class="stat"><div class="k">App · uptime · phone 🔋</div><div class="v" id="sApp">—</div></div>
     </div>
@@ -286,6 +287,9 @@ async function poll(){
     micOn = !(s.phone_info && s.phone_info.mic === false);
     $("sEars").textContent = micOn ? ((s.phone_info && s.phone_info.ears) || "—") : "muted 🔇";
     $("micBtn").textContent = micOn ? "mute" : "unmute";
+    if (s.phone_info && s.phone_info.ear_gate != null && document.activeElement !== $("earSel")) {
+      const g = s.phone_info.ear_gate; $("earSel").value = g <= 1 ? "0" : (g >= 5 ? "6" : "3");
+    }
     $("sLat").textContent = s.latency_avg==null ? "—" : s.latency_avg.toFixed(1)+" s";
     const up = s.uptime_s, v = s.phone_info && s.phone_info.version;
     const pb = s.phone_info && s.phone_info.phone_battery;
