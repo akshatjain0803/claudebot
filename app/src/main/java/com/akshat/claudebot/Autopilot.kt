@@ -76,6 +76,7 @@ class Autopilot(
     var flip = false            // camera image mirrored (learned automatically by Vision; dashboard can override)
         set(v) { field = v; vision.mirror = v }
     var speed = 65              // cruise wheel speed %
+    var maxPower = 80           // never drive a wheel harder than this (no capacitor on the 5 V rail yet)
     var cmPerSecPerPct = 0.5f   // forward speed: cm/s per wheel-% (W60,60 ~ 30 cm/s)
     var degPerSecPerPct = 2.1f  // spin rate: deg/s per wheel-% (W60,-60 ~ 126 deg/s)
 
@@ -856,7 +857,8 @@ class Autopilot(
      *  Unchanged commands are only repeated every 300 ms (keep-alive), to keep the serial line quiet. */
     private fun wheels(l: Int, r: Int, straight: Boolean = false) {
         fun fix(v: Int): Int {
-            val c = (v.coerceIn(-100, 100) / 3) * 3
+            // power cap: above ~80% the motors pull the battery down so hard that the Bluetooth module resets
+            val c = (v.coerceIn(-maxPower, maxPower) / 3) * 3
             return if (c != 0 && abs(c) < 35) 35 * (if (c > 0) 1 else -1) else c
         }
         // remember when we mean to go straight (to learn the trim)
