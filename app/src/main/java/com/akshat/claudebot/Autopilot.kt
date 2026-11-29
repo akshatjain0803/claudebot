@@ -44,7 +44,12 @@ class Autopilot(
     private val onEvent: (state: String, detail: String) -> Unit,
     private val onFace: (String) -> Unit,
     private val onMap: (JSONObject) -> Unit,                 // pose + new obstacle points, ~1/s
+    private val heading: Heading,                            // phone gyroscope: which way we face
 ) {
+    private var yaw0 = 0.0                                   // gyro yaw that means theta = 0
+    private var yawSet = false
+    val usingGyro: Boolean get() = heading.available && heading.fresh
+
     @Volatile var mode = "off"
         private set
 
@@ -122,8 +127,15 @@ class Autopilot(
         }
     }
 
+    /** Continue from where the laptop's saved map says we are (after an app restart). */
+    fun restorePose(px: Double, py: Double, thetaDeg: Double) {
+        x = px; y = py; theta = Math.toRadians(thetaDeg)
+        yawSet = false                                         // re-anchor the gyro at the next reading
+    }
+
     fun resetMap() {
         x = 0.0; y = 0.0; theta = 0.0
+        yawSet = false
         synchronized(hits) { while (hits.length() > 0) hits.remove(0) }
         history.clear()
     }
@@ -173,10 +185,13 @@ class Autopilot(
         val now = SystemClock.elapsedRealtime()
         val dt = (now - lastIntegrate) / 1000.0
         lastIntegrate = now
+        if (usingGyro) {
+            if (!yawSet) { yaw0 = heading.yaw - theta; yawSet = true }
+            theta = heading.yaw - yaw0                         // real heading from the gyroscope
+        }
         if (curL == 0 && curR == 0) return
         val v = (curL + curR) / 2.0 * cmPerSecPerPct
-        val w = Math.toRadians((curR - curL) / 2.0 * degPerSecPerPct)
-        theta += w * dt
+        if (!usingGyro) theta += Math.toRadians((curR - curL) / 2.0 * degPerSecPerPct) * dt
         x += v * dt * cos(theta)
         y += v * dt * sin(theta)
     }
@@ -197,7 +212,7 @@ class Autopilot(
             if (now - lastMapSent > 1000 && (mode != "off" || hits.length() > 0)) {
                 lastMapSent = now
                 val o = JSONObject().put("x", x.toInt()).put("y", y.toInt())
-                    .put("theta", Math.toDegrees(theta).toInt()).put("mode", mode)
+                    .put("theta", Math.toDegrees(theta).toInt()).put("mode", mode).put("gyro", usingGyro)
                 synchronized(hits) {
                     o.put("hits", JSONArray(hits.toString()))
                     while (hits.length() > 0) hits.remove(0)
@@ -418,13 +433,26 @@ class Autopilot(
         return r
     }
 
-    /** Turn in place by roughly this many degrees (positive = left / counter-clockwise). */
+    /** Turn in place by this many degrees (positive = left / counter-clockwise).
+     *  With the gyroscope it turns until the heading really changed by that much; otherwise by timing. */
     private suspend fun turnBy(deg: Double) {
-        val pct = 55
-        val ms = (abs(deg) / (pct * degPerSecPerPct) * 1000).toLong().coerceIn(80, 3000)
-        val dir = if (deg > 0) -1 else 1                    // turnInPlace(+1) spins right
-        val until = SystemClock.elapsedRealtime() + ms
-        while (SystemClock.elapsedRealtime() < until && mode != "off") { turnInPlace(dir, pct); delay(60) }
+        val dirFor = { d: Double -> if (d > 0) -1 else 1 }   // turnInPlace(+1) spins right
+        if (usingGyro) {
+            val target = theta + Math.toRadians(deg)
+            val until = SystemClock.elapsedRealtime() + 4000
+            while (SystemClock.elapsedRealtime() < until && mode != "off") {
+                integrate()
+                val left = Math.toDegrees(target - theta)
+                if (abs(left) < 6) break
+                turnInPlace(dirFor(left), if (abs(left) < 25) 42 else 58)   // slow down near the target
+                delay(40)
+            }
+        } else {
+            val pct = 55
+            val ms = (abs(deg) / (pct * degPerSecPerPct) * 1000).toLong().coerceIn(80, 3000)
+            val until = SystemClock.elapsedRealtime() + ms
+            while (SystemClock.elapsedRealtime() < until && mode != "off") { turnInPlace(dirFor(deg), pct); delay(60) }
+        }
         wheels(0, 0); delay(120)
     }
 

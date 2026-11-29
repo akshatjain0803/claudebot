@@ -208,6 +208,9 @@ class Hub:
                     log(f"phone connected (app v{msg.get('version')})")
                     await self.event({"type": "phone_connected", "app_version": msg.get("version")})
                     await self.update_streaming()
+                    if self.map.trail:                     # carry on the saved map where we left off
+                        x, y, th = self.map.pose
+                        await self.to_phone({"type": "map_pose", "x": x, "y": y, "theta": th})
                 elif t == "frame":
                     try:
                         self.frame = base64.b64decode(msg.get("jpeg", ""))

@@ -162,7 +162,7 @@
   </section>
 
   <section class="card span8">
-    <h2>House map <span class="hint" style="text-transform:none;letter-spacing:0">— rough, from wheel timing; drifts over time</span></h2>
+    <h2>House map <span class="hint" style="text-transform:none;letter-spacing:0" id="mapHint">— direction from the phone's gyroscope, distance from wheel timing</span></h2>
     <canvas id="map" width="900" height="420" style="width:100%;background:#0f1218;border:1px solid var(--line);border-radius:10px"></canvas>
     <div class="row" style="margin-top:8px">
       <span class="hint" style="margin:0">● robot · <span style="color:#ffb454">■</span> obstacles · <span style="color:#6cb6ff">—</span> path driven · labels = places Claude named</span>
@@ -301,6 +301,7 @@ async function poll(){
       $("sL").textContent = fl && fl[0]==="1" ? "floor ✓" : "EDGE ⚠";
       $("sR").textContent = fl && fl[1]==="1" ? "floor ✓" : "EDGE ⚠";
     }
+    $("mapHint").textContent = pi.gyro === false ? "— no gyroscope reading: direction estimated from wheel timing (drifts)" : "— direction from the phone's gyroscope, distance from wheel timing";
     const att = s.attention || "normal";
     document.querySelectorAll("#attRow button").forEach(b => b.className = b.dataset.l === att ? "primary" : "");
     $("attHint").textContent = {

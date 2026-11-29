@@ -55,6 +55,7 @@ class BodyController(private val activity: ComponentActivity) {
     private lateinit var camera: CameraSnap
     private lateinit var discovery: Discovery
     private lateinit var autopilot: Autopilot
+    private lateinit var heading: Heading
     private var lastTeleSent = 0L
 
     // tickle: taps within a short window
@@ -107,12 +108,14 @@ class BodyController(private val activity: ComponentActivity) {
         )
         camera = CameraSnap(activity)
         discovery = Discovery(activity) { url -> onBrainFound(url) }
+        heading = Heading(activity).also { it.start() }
         autopilot = Autopilot(
             activity, scope, camera,
             drive = { cmd -> bt.send(cmd) },
             onEvent = { st, detail -> onAutopilotEvent(st, detail) },
             onFace = { e -> if (!state.value.speaking) setEmotion(e) },
             onMap = { o -> send(o.put("type", "map")) },
+            heading = heading,
         ).apply {
             flip = prefs.getBoolean("follow_flip", false)
             cmPerSecPerPct = prefs.getFloat("cm_per_pct", 0.5f)
@@ -182,6 +185,7 @@ class BodyController(private val activity: ComponentActivity) {
             "mode" -> setMode(m.optString("mode", "off"))
             "roam_hint" -> autopilot.hint = m.optString("direction").ifBlank { null }
             "map_reset" -> autopilot.resetMap()
+            "map_pose" -> autopilot.restorePose(m.optDouble("x"), m.optDouble("y"), m.optDouble("theta"))
             "follow_settings" -> {
                 if (m.has("flip")) { autopilot.flip = m.optBoolean("flip"); prefs.edit().putBoolean("follow_flip", autopilot.flip).apply() }
                 if (m.has("cm_per_pct")) { autopilot.cmPerSecPerPct = m.optDouble("cm_per_pct").toFloat(); prefs.edit().putFloat("cm_per_pct", autopilot.cmPerSecPerPct).apply() }
@@ -404,6 +408,7 @@ class BodyController(private val activity: ComponentActivity) {
                 .put("live", if (::camera.isInitialized) camera.live else false)
                 .put("mic", micOn)
                 .put("phone_battery", phoneBattery())
+                .put("gyro", if (::autopilot.isInitialized) autopilot.usingGyro else false)
                 .put("mode", if (::autopilot.isInitialized) autopilot.status() else "off")
                 .put("follow_flip", if (::autopilot.isInitialized) autopilot.flip else false)
                 .put("version", BuildConfig.VERSION_CODE)
@@ -442,6 +447,7 @@ class BodyController(private val activity: ComponentActivity) {
     fun shutdown() {
         if (!started) return
         autopilot.shutdown()
+        heading.stop()
         voice.shutdown()
         discovery.stop()
         bt.stop()
