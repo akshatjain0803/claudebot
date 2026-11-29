@@ -149,6 +149,12 @@ class Hub:
                     self.heard_at = time.time()
                     self.note("heard", f"{msg.get('text', '')}   (ears {msg.get('ear_ms', '?')} ms, {msg.get('engine', '')})")
                     await self.event(msg)
+                elif t == "mode_event":
+                    self.phone_info["mode"] = msg.get("mode")
+                    await self.event({"type": "mode", "mode": msg.get("mode"), "state": msg.get("state"),
+                                      "detail": msg.get("detail", "")})
+                elif t == "telemetry":
+                    self.last_sensors = msg.get("line", "")
                 elif t == "mic":
                     self.phone_info["mic"] = msg.get("enabled")
                     await self.event({"type": "mic", "enabled": msg.get("enabled")})
@@ -328,6 +334,16 @@ async def dashboard_action(a: dict) -> str:
             hub.frame = None
         ok = await hub.to_phone({"type": "live", "enabled": hub.live_wanted, "fps": int(a.get("fps", 4))})
         return ("live camera " + ("on" if hub.live_wanted else "off")) if ok else "phone not connected"
+    if kind == "mode":
+        ok = await hub.to_phone({"type": "mode", "mode": a.get("mode", "off")})
+        hub.note("event", f"(dashboard) mode -> {a.get('mode', 'off')}")
+        return f"mode {a.get('mode', 'off')}" if ok else "phone not connected"
+    if kind == "follow_settings":
+        msg = {"type": "follow_settings"}
+        for k in ("flip", "speed"):
+            if k in a:
+                msg[k] = a[k]
+        return "ok" if await hub.to_phone(msg) else "phone not connected"
     if kind == "mic":
         ok = await hub.to_phone({"type": "mic", "enabled": bool(a.get("enabled", True))})
         return ("mic " + ("on" if a.get("enabled", True) else "off")) if ok else "phone not connected"
@@ -565,6 +581,46 @@ async def scan() -> str:
 async def distance_sensor(on: bool = True) -> str:
     """Switch the ultrasonic sensor on/off (only when it is wired in)."""
     return "\n".join(await hub.robot("U1" if on else "U0"))
+
+
+@mcp.tool()
+async def follow_me(on: bool = True) -> str:
+    """
+    Follow mode: the phone sees people and drives after the nearest one continuously (it does the driving
+    itself, ~8 times a second - you don't steer). It waits when the person is close, carries on when they walk,
+    turns to search when it loses them, and only stops when told (follow_me(False) / stop_modes).
+    You get 'mode' events: started, near, lost, found, edge, stopped. Keep chatting while it drives.
+    """
+    ok = await hub.to_phone({"type": "mode", "mode": "follow" if on else "off"})
+    return ("following" if on else "stopped following") if ok else "phone not connected"
+
+
+@mcp.tool()
+async def roam(on: bool = True) -> str:
+    """
+    Roam mode: wander around the house continuously by itself (cruise, back off from obstacles and edges,
+    turn, carry on). Pauses every ~30 s ('mode' event state=pause) - a good moment to look() and learn the house.
+    """
+    ok = await hub.to_phone({"type": "mode", "mode": "roam" if on else "off"})
+    return ("roaming" if on else "stopped roaming") if ok else "phone not connected"
+
+
+@mcp.tool()
+async def stop_modes() -> str:
+    """Stop follow / roam mode and stand still."""
+    ok = await hub.to_phone({"type": "mode", "mode": "off"})
+    return "stopped" if ok else "phone not connected"
+
+
+@mcp.tool()
+async def follow_settings(flip: bool | None = None, speed: int | None = None) -> str:
+    """Tune follow/roam: flip=True if the robot turns AWAY from the person instead of toward them; speed 35-90 (default 55)."""
+    msg = {"type": "follow_settings"}
+    if flip is not None:
+        msg["flip"] = flip
+    if speed is not None:
+        msg["speed"] = max(35, min(int(speed), 90))
+    return "ok" if await hub.to_phone(msg) else "phone not connected"
 
 
 @mcp.tool()

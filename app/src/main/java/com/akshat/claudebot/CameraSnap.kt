@@ -23,34 +23,52 @@ class CameraSnap(private val activity: ComponentActivity) {
     private var capture: ImageCapture? = null
     private var analysis: ImageAnalysis? = null
     private val liveExec = Executors.newSingleThreadExecutor()
-    @Volatile private var lastFrameAt = 0L
+
+    /** A frame consumer: gets upright bitmaps at most fps times per second. */
+    private class Consumer(val gapMs: Long, val fn: (Bitmap) -> Unit) { var last = 0L }
+    private val consumers = java.util.concurrent.ConcurrentHashMap<String, Consumer>()
 
     /** Live view: calls onFrame(base64 jpeg) ~fps times per second until stopLive(). */
-    @Volatile var live = false
-        private set
+    val live: Boolean get() = consumers.containsKey("live")
 
-    fun startLive(fps: Int = 4, maxSide: Int = 480, onFrame: (String) -> Unit) {
+    fun startLive(fps: Int = 4, maxSide: Int = 480, onFrame: (String) -> Unit) =
+        addConsumer("live", fps) { bmp -> onFrame(encodeBitmap(bmp, 0, maxSide, 55)) }
+
+    fun stopLive() = removeConsumer("live")
+
+    fun addConsumer(name: String, fps: Int, fn: (Bitmap) -> Unit) {
+        consumers[name] = Consumer(1000L / fps.coerceIn(1, 15), fn)
+        ensureAnalyzer()
+    }
+
+    fun removeConsumer(name: String) {
+        consumers.remove(name)
+        if (consumers.isEmpty()) analysis?.clearAnalyzer()
+    }
+
+    private fun ensureAnalyzer() {
         val a = analysis ?: return
-        live = true
-        val gap = 1000L / fps.coerceIn(1, 10)
         a.setAnalyzer(liveExec) { img ->
             try {
                 val now = SystemClock.elapsedRealtime()
-                if (live && now - lastFrameAt >= gap) {
-                    lastFrameAt = now
-                    val bmp = img.toBitmap()
-                    onFrame(encodeBitmap(bmp, img.imageInfo.rotationDegrees, maxSide, 55))
+                val due = consumers.values.filter { now - it.last >= it.gapMs }
+                if (due.isNotEmpty()) {
+                    var bmp = img.toBitmap()
+                    val rot = img.imageInfo.rotationDegrees
+                    if (rot != 0) {
+                        val m = Matrix().apply { postRotate(rot.toFloat()) }
+                        bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                    }
+                    for (c in due) {
+                        c.last = now
+                        try { c.fn(bmp) } catch (_: Exception) {}
+                    }
                 }
             } catch (_: Exception) {
             } finally {
                 img.close()
             }
         }
-    }
-
-    fun stopLive() {
-        live = false
-        analysis?.clearAnalyzer()
     }
 
     fun bind() {
@@ -71,6 +89,7 @@ class CameraSnap(private val activity: ComponentActivity) {
                 try {
                     provider.bindToLifecycle(activity, selector, ic, an)
                     analysis = an
+                    if (consumers.isNotEmpty()) ensureAnalyzer()
                 } catch (e: Exception) {
                     provider.unbindAll()
                     provider.bindToLifecycle(activity, selector, ic)   // phone can't do both at once

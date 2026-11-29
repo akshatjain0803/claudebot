@@ -10,3 +10,4 @@ local.properties
 secret/
 laptop/robot_log/
 __pycache__/
+app/src/main/assets/*.tflite

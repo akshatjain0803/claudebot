@@ -94,6 +94,19 @@
     <div class="bars" id="bars"></div>
     <div class="hint">Green &lt; 3 s · amber 3–5 s · red &gt; 5 s. Measured from when you stop talking to the first reply.</div>
 
+    <h2 style="margin-top:18px">Modes</h2>
+    <div class="row">
+      <button id="mFollow" onclick="act({kind:'mode',mode:'follow'})">🚶 Follow me</button>
+      <button id="mRoam" onclick="act({kind:'mode',mode:'roam'})">🧭 Roam</button>
+      <button class="stop" onclick="act({kind:'mode',mode:'off'})">Stop</button>
+      <span class="hint" style="margin:0" id="modeHint">off</span>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <label class="hint" style="margin:0"><input type="checkbox" id="flip" onchange="act({kind:'follow_settings',flip:this.checked})"> turns the wrong way? flip</label>
+      <span class="hint" style="margin:0">speed</span>
+      <select id="fspeed" onchange="act({kind:'follow_settings',speed:+this.value})" style="flex:0 0 auto"><option>40</option><option>50</option><option selected>55</option><option>65</option><option>75</option></select>
+    </div>
+
     <h2 style="margin-top:18px">Drive</h2>
     <div class="pad">
       <span></span><button onclick="drive('forward')">▲</button><span></span>
@@ -210,6 +223,18 @@ async function poll(){
     $("sApp").textContent = (v ? "v"+v : "—") + " · " + (up>3600 ? Math.floor(up/3600)+"h" : Math.floor(up/60)+"m");
     $("bars").innerHTML = s.latency.map(x => `<div class="${x>5?'slow':x>3?'mid':''}" style="height:${Math.min(100,x/8*100)}%" title="${x}s"></div>`).join("");
     parseSens(s.sensors);
+    const pi = s.phone_info || {};
+    const mode = (pi.mode || "off");
+    $("modeHint").textContent = mode;
+    $("mFollow").className = mode.startsWith("follow") ? "primary" : "";
+    $("mRoam").className = mode.startsWith("roam") ? "primary" : "";
+    if (document.activeElement !== $("flip")) $("flip").checked = !!pi.follow_flip;
+    if (s.sensors && s.sensors.startsWith("T ")) {
+      const p = s.sensors.split(" "); const d = +p[1];
+      $("sDist").textContent = d < 0 ? "clear" : d + " cm";
+      $("sL").textContent = p[2] && p[2][0]==="1" ? "floor ✓" : "EDGE ⚠";
+      $("sR").textContent = p[2] && p[2][1]==="1" ? "floor ✓" : "EDGE ⚠";
+    }
     const key = JSON.stringify(s.feed);
     if(key !== lastFeed){
       lastFeed = key;

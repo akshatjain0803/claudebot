@@ -33,6 +33,13 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/claudebot.jks"
 
+      - name: Download person-detection model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fsSL -o app/src/main/assets/efficientdet_lite0.tflite \
+            https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite
+          ls -la app/src/main/assets
+
       - name: Build APK
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/claudebot.jks

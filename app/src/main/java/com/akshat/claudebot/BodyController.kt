@@ -31,6 +31,7 @@ class BodyController(private val activity: ComponentActivity) {
         val waiting: Boolean = false,
         val lastReplyMs: Long = 0,
         val micOn: Boolean = true,
+        val mode: String = "off",
     )
 
     val state = MutableStateFlow(UiState())
@@ -53,6 +54,11 @@ class BodyController(private val activity: ComponentActivity) {
     private lateinit var brain: BrainLink
     private lateinit var camera: CameraSnap
     private lateinit var discovery: Discovery
+    private lateinit var autopilot: Autopilot
+    private var lastTeleSent = 0L
+
+    // tickle: taps within a short window
+    private val taps = ArrayDeque<Long>()
 
     // latency tracking: heard -> first reply from the brain
     private var heardAt = 0L
@@ -81,7 +87,7 @@ class BodyController(private val activity: ComponentActivity) {
         bt = BtLink(
             activity,
             deviceName = { robotName },
-            onLine = { line -> send(JSONObject().put("type", "robot").put("line", line)) },
+            onLine = { line -> activity.runOnUiThread { onRobotLine(line) } },
             onConnected = { c ->
                 state.update { it.copy(bt = c) }
                 sendStatus()
@@ -100,6 +106,15 @@ class BodyController(private val activity: ComponentActivity) {
         )
         camera = CameraSnap(activity)
         discovery = Discovery(activity) { url -> onBrainFound(url) }
+        autopilot = Autopilot(
+            activity, scope, camera,
+            drive = { cmd -> bt.send(cmd) },
+            onEvent = { st, detail -> onAutopilotEvent(st, detail) },
+            onFace = { e -> if (!state.value.speaking) setEmotion(e) },
+        ).apply {
+            flip = prefs.getBoolean("follow_flip", false)
+            speed = prefs.getInt("follow_speed", 55)
+        }
 
         voice.listenEnabled = micOn
         state.update { it.copy(micOn = micOn) }
@@ -133,6 +148,8 @@ class BodyController(private val activity: ComponentActivity) {
             "face" -> { replyArrived(); setEmotion(m.optString("emotion", "neutral")) }
             "robot" -> {
                 val cmd = m.optString("cmd")
+                // Claude driving by hand takes over from follow / roam
+                if (autopilot.mode != "off" && cmd.isNotEmpty() && cmd[0].uppercaseChar() in "FBLRWS") autopilot.stop()
                 if (!bt.send(cmd)) {
                     send(JSONObject().put("type", "robot").put("line", "ERR phone is not connected to the robot (Bluetooth)"))
                 }
@@ -158,6 +175,12 @@ class BodyController(private val activity: ComponentActivity) {
                 voice.setListening(want, m.optString("lang").ifBlank { null })
             }
             "mic" -> setMic(m.optBoolean("enabled", true))
+            "mode" -> setMode(m.optString("mode", "off"))
+            "follow_settings" -> {
+                if (m.has("flip")) { autopilot.flip = m.optBoolean("flip"); prefs.edit().putBoolean("follow_flip", autopilot.flip).apply() }
+                if (m.has("speed")) { autopilot.speed = m.optInt("speed", 55).coerceIn(35, 90); prefs.edit().putInt("follow_speed", autopilot.speed).apply() }
+                sendStatus()
+            }
             "voice" -> {
                 voice.pitch = m.optDouble("pitch", voice.pitch.toDouble()).toFloat()
                 voice.rate = m.optDouble("rate", voice.rate.toDouble()).toFloat()
@@ -177,6 +200,7 @@ class BodyController(private val activity: ComponentActivity) {
     private fun onHeard(text: String, lang: String, earMs: Long) {
         lastEventAt = System.currentTimeMillis()
         state.update { it.copy(hearing = text) }
+        quickCommand(text)
         if (brain.connected) {
             heardAt = System.currentTimeMillis()
             send(JSONObject().put("type", "heard").put("text", text).put("lang", lang)
@@ -242,11 +266,77 @@ class BodyController(private val activity: ComponentActivity) {
 
     fun toggleMic() = setMic(!micOn)
 
+    // ---------------- movement modes (run on the phone, in parallel with Claude) ----------------
+
+    fun setMode(m: String) {
+        if (m == "off") autopilot.stop() else autopilot.start(m)
+        state.update { it.copy(mode = autopilot.mode) }
+        sendStatus()
+    }
+
+    private fun onAutopilotEvent(st: String, detail: String) {
+        state.update { it.copy(mode = autopilot.mode) }
+        lastEventAt = System.currentTimeMillis()
+        send(JSONObject().put("type", "mode_event").put("mode", autopilot.mode).put("state", st).put("detail", detail))
+        sendStatus()
+    }
+
+    /** Instant reflexes for a few phrases, before Claude even hears them. Claude still gets the words. */
+    private fun quickCommand(text: String) {
+        val t = " " + text.lowercase() + " "
+        val stopWords = listOf(" stop", "ruko", "ruk ja", "ruk jao", "रुको", "रुक जा", "बस ", " bas ", "stay")
+        val followWords = listOf("follow me", "follow kar", "mere peeche", "mere piche", "peeche aao", "piche aao", "मेरे पीछे", "पीछे आओ", "start following")
+        val roamWords = listOf("roam", "go explore", "explore", "ghoomo", "ghum lo", "घूमो", "घूम")
+        when {
+            stopWords.any { it in t } && autopilot.mode != "off" -> { setMode("off"); voice.chirp("ack") }
+            followWords.any { it in t } -> { setMode("follow"); voice.chirp("happy") }
+            roamWords.any { it in t } && autopilot.mode != "roam" -> { setMode("roam"); voice.chirp("happy") }
+        }
+    }
+
+    private fun onRobotLine(line: String) {
+        if (::autopilot.isInitialized && autopilot.onRobotLine(line)) {
+            // telemetry for the dashboard, at most once a second
+            val now = System.currentTimeMillis()
+            if (line.startsWith("T ") && now - lastTeleSent > 1000) {
+                lastTeleSent = now
+                send(JSONObject().put("type", "telemetry").put("line", line))
+            }
+            return
+        }
+        send(JSONObject().put("type", "robot").put("line", line))
+    }
+
+    /** Petting: 1-2 taps = love, 3-4 = giggly wiggle, 5+ = "stop tickling me!" */
     fun onTouched() {
         lastEventAt = System.currentTimeMillis()
-        send(JSONObject().put("type", "touch"))
-        voice.chirp("happy")
-        tempEmotion("love", 2500)
+        val now = System.currentTimeMillis()
+        taps.addLast(now)
+        while (taps.isNotEmpty() && now - taps.first() > 3000) taps.removeFirst()
+        val n = taps.size
+        send(JSONObject().put("type", "touch").put("taps", n))
+        when {
+            n >= 5 -> {
+                voice.chirp("angry")
+                tempEmotion("angry", 3000)
+                if (n == 5 && !state.value.speaking) voice.speak("Hey! Stop it! That tickles too much!", "en-IN")
+            }
+            n >= 3 -> {
+                voice.chirp("happy")
+                tempEmotion("excited", 2000)
+                if (autopilot.mode == "off") scope.launch {        // giggle wiggle
+                    repeat(2) {
+                        bt.send("W55,-55"); delay(140)
+                        bt.send("W-55,55"); delay(140)
+                    }
+                    bt.send("W0,0")
+                }
+            }
+            else -> {
+                voice.chirp("happy")
+                tempEmotion("love", 2500)
+            }
+        }
     }
 
     private suspend fun instinctLoop() {
@@ -290,6 +380,8 @@ class BodyController(private val activity: ComponentActivity) {
                 .put("ears", if (::voice.isInitialized) voice.engine else "?")
                 .put("live", if (::camera.isInitialized) camera.live else false)
                 .put("mic", micOn)
+                .put("mode", if (::autopilot.isInitialized) autopilot.status() else "off")
+                .put("follow_flip", if (::autopilot.isInitialized) autopilot.flip else false)
                 .put("version", BuildConfig.VERSION_CODE)
         )
     }
@@ -325,6 +417,7 @@ class BodyController(private val activity: ComponentActivity) {
 
     fun shutdown() {
         if (!started) return
+        autopilot.shutdown()
         voice.shutdown()
         discovery.stop()
         bt.stop()

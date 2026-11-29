@@ -1,5 +1,5 @@
 // =====================================================================
-//  ClaudeBot firmware v2.2  -  body, reflexes and senses
+//  ClaudeBot firmware v2.3  -  body, reflexes and senses
 //  Board: Arduino Uno + Roinco L293D motor shield + HC-05 + SG90 servo
 //
 //  Wiring:
@@ -15,7 +15,10 @@
 //    D distance cm   C scan (5 angles)   U1/U0 ultrasonic on/off
 //    P probe: raw sensor readings  ->  "SENS irL=0 irR=0 floorL=1 floorR=1 dist=34"
 //    K learn floor: hold robot ON the floor, send K -> saves what "floor" looks like
-//    G1/G0 edge guard on/off (stops forward moves at a table edge / stairs)
+//    G1/G0 edge guard on/off
+//    W<l>,<r>  continuous drive, wheel speeds -100..100 (e.g. W60,40). Must be repeated at least every
+//              500 ms or the robot stops (used by follow / roam modes on the phone). Streams
+//              "T <dist> <floorL><floorR>" telemetry every 150 ms while driving. W0,0 = stop. (stops forward moves at a table edge / stairs)
 //    ?  status
 //  Spontaneous lines:  STOP obstacle Ncm | STOP edge L/R/LR | LIFTED | LANDED
 // =====================================================================
@@ -54,6 +57,12 @@ String usbBuf = "", btBuf = "";
 int edgeHits = 0, obstacleHits = 0;
 unsigned long lastEdgeCheck = 0;
 bool lifted = false;
+
+// continuous drive (follow / roam)
+bool driveMode = false;
+int wL = 0, wR = 0;
+unsigned long driveUntil = 0, lastTele = 0, lastDriveDist = 0;
+int lastDist = -1;
 unsigned long liftChangeAt = 0;
 
 void reply(const String &s) { Serial.println(s); bt.println(s); }
@@ -145,9 +154,67 @@ void updateMotion() {
   }
 }
 
+void setWheel(int dirPin, int pwmPin, int pct) {
+  int duty = map(constrain(abs(pct), 0, 100), 0, 100, 0, 255);
+  driveMotor(dirPin, pwmPin, pct > 0 ? 1 : (pct < 0 ? -1 : 0), duty);
+}
+
+void endDrive(const String &why) {
+  driveMode = false; wL = wR = 0;
+  setMotors(0, 0, 0);
+  if (why.length()) reply(why);
+}
+
+void startDrive(const String &args) {
+  int comma = args.indexOf(',');
+  int l = constrain(args.substring(0, comma < 0 ? args.length() : comma).toInt(), -100, 100);
+  int r = comma < 0 ? l : constrain(args.substring(comma + 1).toInt(), -100, 100);
+  if (moving) stopAll();
+  if (l == 0 && r == 0) { endDrive(""); return; }
+  bool fwd = (l + r) > 0;
+  if (!driveMode) {                       // first command: refuse to start forward into an edge / obstacle
+    edgeHits = 0; obstacleHits = 0;
+    if (fwd && edgeGuard) { String e = steadyEdge(); if (e.length()) { reply("STOP edge " + edgeInfo(e)); return; } }
+  }
+  wL = l; wR = r;
+  driveMode = true;
+  driveUntil = millis() + 500;
+}
+
+void updateDrive() {
+  if (!driveMode) return;
+  unsigned long now = millis();
+  if ((long)(now - driveUntil) >= 0) { endDrive("DONE drive"); return; }
+  bool fwd = (wL + wR) > 0;
+
+  if (fwd && edgeGuard && now - lastEdgeCheck >= 8) {
+    lastEdgeCheck = now;
+    String e = edgeSide();
+    edgeHits = e.length() ? edgeHits + 1 : 0;
+    if (edgeHits >= 3) {
+      setMotors(-1, -1, 160); delay(150);
+      edgeHits = 0;
+      endDrive("STOP edge " + edgeInfo(e));
+      return;
+    }
+  }
+  if (now - lastDriveDist >= 70) {
+    lastDriveDist = now;
+    lastDist = readDistance();
+    obstacleHits = (fwd && realObstacle(lastDist)) ? obstacleHits + 1 : 0;
+    if (obstacleHits >= 2) { obstacleHits = 0; endDrive("STOP obstacle " + String(lastDist) + "cm"); return; }
+  }
+  setWheel(L_DIR, L_PWM, wL);
+  setWheel(R_DIR, R_PWM, wR);
+  if (now - lastTele >= 150) {
+    lastTele = now;
+    reply("T " + String(lastDist) + " " + String(floorL() ? 1 : 0) + String(floorR() ? 1 : 0));
+  }
+}
+
 // picked up / put down detection (both sensors lose the floor while not moving)
 void watchLift() {
-  if (moving) return;
+  if (moving || driveMode) return;
   bool nowLifted = !floorL() && !floorR();
   unsigned long now = millis();
   if (nowLifted != lifted) {
@@ -179,8 +246,9 @@ void handle(String c) {
   char k = toupper(c[0]);
   int v = c.length() > 1 ? c.substring(1).toInt() : 0;
   switch (k) {
-    case 'F': case 'B': case 'L': case 'R': startMove(k, v); break;
-    case 'S': stopAll(); reply("OK S"); break;
+    case 'F': case 'B': case 'L': case 'R': if (driveMode) endDrive(""); startMove(k, v); break;
+    case 'S': endDrive(""); stopAll(); reply("OK S"); break;
+    case 'W': startDrive(c.substring(1)); break;
     case 'V': speedPct = constrain(v, 20, 100); reply("OK V" + String(speedPct)); break;
     case 'H': head.write(constrain(v, 0, 180)); reply("OK H" + String(constrain(v, 0, 180))); break;
     case 'U': sensorOn = (v != 0); reply(String("OK U") + (sensorOn ? "1" : "0")); break;
@@ -194,7 +262,7 @@ void handle(String c) {
             " dist=" + String(readDistance()));
       break;
     case '?':
-      reply(String("STATUS v2.2 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) +
+      reply(String("STATUS v2.3 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) +
             " dist=" + String(readDistance()) + " edge=" + (edgeSide().length() ? edgeSide() : "none") +
             " guard=" + (edgeGuard ? "1" : "0"));
       break;
@@ -221,12 +289,13 @@ void setup() {
   head.write(90);
   Serial.begin(9600);
   bt.begin(9600);
-  reply("CLAUDEBOT v2.2 ready");
+  reply("CLAUDEBOT v2.3 ready");
 }
 
 void loop() {
   readStream(Serial, usbBuf);
   readStream(bt, btBuf);
   updateMotion();
+  updateDrive();
   watchLift();
 }

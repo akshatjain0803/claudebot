@@ -49,6 +49,9 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    androidResources {
+        noCompress += "tflite"
+    }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -70,4 +73,7 @@ dependencies {
     implementation("androidx.camera:camera-core:$camerax")
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
+
+    // on-device person detection for follow mode
+    implementation("com.google.mediapipe:tasks-vision:0.10.14")
 }
