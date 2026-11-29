@@ -153,7 +153,7 @@ class Autopilot(
             try { vision.process(bmp, th) } catch (_: Throwable) {}
             frameNo++
             if (mode == "follow" || frameNo % 3 == 0) detect(bmp, th)     // people: every frame when following
-            if (mode == "home" || frameNo % 6 == 0) findHomeMarker(bmp, th) // home QR: every frame when going home
+            if (mode == "home" || frameNo % 3 == 0) findMarkers(bmp, th)    // QR codes: home + keep-out doors
         }
         if (odoJob == null) odoJob = scope.launch { odometryLoop() }
         job = scope.launch {
@@ -442,7 +442,7 @@ class Autopilot(
                     if (lostTold) { onEvent("found", "person in view again"); onFace("happy"); lostTold = false }
                     searchStart = 0L
                     searchDir = if (rel >= 0) 1 else -1
-                    val arrived = abs(rel) < 25 && dist in 2..FOLLOW_STOP_CM
+                    val arrived = (abs(rel) < 25 && dist in 2..FOLLOW_STOP_CM) || nogoAhead(now)   // wait at keep-out doors
                     when {
                         arrived -> {
                             if (!nearTold) { onEvent("near", "right at their feet - waiting"); onFace("love"); nearTold = true }
@@ -470,6 +470,7 @@ class Autopilot(
                 // ---- just went out of sight: keep going the way they went (people walk faster than me)
                 t != null && age < 3500 -> {
                     when {
+                        nogoAhead(now) -> wheels(0, 0)                      // they went into the bathroom/balcony: wait
                         abs(rel) > 30 -> turnInPlace(if (rel > 0) -1 else 1, 70)
                         dist in 2..40 -> wheels(0, 0)
                         else -> {
@@ -523,7 +524,7 @@ class Autopilot(
             // camera bumper: the middle of the view is blocked while a side is clearly open (wall corner, chair leg...)
             val visBlocked = vision.fresh && vision.freeC < 0.2f && maxOf(vision.freeL, vision.freeR) > 0.45f
             if (visBlocked) visHits++ else visHits = 0
-            val blocked = b != null || (aheadFresh(now) && ahead in 2..stopCm(speed)) || visHits >= 2
+            val blocked = b != null || (aheadFresh(now) && ahead in 2..stopCm(speed)) || visHits >= 2 || nogoAhead(now)
             if (blocked) {
                 blocks.addLast(now)
                 while (blocks.isNotEmpty() && now - blocks.first() > 15_000) blocks.removeFirst()
@@ -572,21 +573,42 @@ class Autopilot(
         homeX = x; homeY = y; homeSet = true
     }
 
-    private fun findHomeMarker(bmp: Bitmap, thetaAtFrame: Double) {
+    /** Printed QR codes: CLAUDEBOT-HOME at the home spot, CLAUDEBOT-NOGO at doors the robot must not pass
+     *  (bathroom, balcony: the floor dips there). */
+    private fun findMarkers(bmp: Bitmap, thetaAtFrame: Double) {
         val codes = try { Tasks.await(qrScanner.process(InputImage.fromBitmap(bmp, 0))) } catch (_: Throwable) { return }
-        val c = codes.firstOrNull { (it.rawValue ?: "").startsWith("CLAUDEBOT-HOME") } ?: return
-        val box = c.boundingBox ?: return
-        var cx = box.exactCenterX() / bmp.width
-        if (flip) cx = 1f - cx
-        val angSize = box.width().toDouble() / bmp.width * HFOV
-        val distCm = markerSizeCm / (2 * tan(angSize / 2))
-        val bearing = thetaAtFrame - (cx - 0.5f) * HFOV
-        marker = Marker(bearing, distCm, cx, SystemClock.elapsedRealtime())
-        // seeing home tells us where we are: fix the map drift
-        if (homeSet && distCm < 300) {
-            x = homeX - distCm * cos(bearing)
-            y = homeY - distCm * sin(bearing)
+        val now = SystemClock.elapsedRealtime()
+        for (c in codes) {
+            val v = c.rawValue ?: continue
+            val box = c.boundingBox ?: continue
+            var cx = box.exactCenterX() / bmp.width
+            if (flip) cx = 1f - cx
+            val angSize = box.width().toDouble() / bmp.width * HFOV
+            val distCm = markerSizeCm / (2 * tan(angSize / 2))
+            val bearing = thetaAtFrame - (cx - 0.5f) * HFOV
+            if (v.startsWith("CLAUDEBOT-HOME")) {
+                marker = Marker(bearing, distCm, cx, now)
+                if (homeSet && distCm < 300) {               // seeing home tells us where we are: fix the map drift
+                    x = homeX - distCm * cos(bearing)
+                    y = homeY - distCm * sin(bearing)
+                }
+            } else if (v.startsWith("CLAUDEBOT-NOGO")) {
+                nogo = Marker(bearing, distCm, cx, now)
+            }
         }
+    }
+
+    @Volatile private var nogo: Marker? = null
+    private var nogoToldAt = 0L
+
+    /** A keep-out door is close ahead -> treat it like a wall (turn away / stop following through it). */
+    private fun nogoAhead(now: Long): Boolean {
+        val n = nogo ?: return false
+        if (now - n.at > 1200) return false
+        val rel = Math.toDegrees(wrap(n.bearing - theta))
+        val close = n.distCm < 110 && abs(rel) < 45
+        if (close && now - nogoToldAt > 20_000) { nogoToldAt = now; onEvent("nogo", "keep-out door ahead (bathroom/balcony) - not going in") }
+        return close
     }
 
     private suspend fun homeLoop() {
@@ -638,7 +660,7 @@ class Autopilot(
                     }
                 } else {
                     // ---- head toward where home is on the map, avoiding things on the way
-                    val blocked = b != null || (dist in 2..stopCm(60)) || (vision.fresh && vision.freeC < 0.2f)
+                    val blocked = b != null || (dist in 2..stopCm(60)) || (vision.fresh && vision.freeC < 0.2f) || nogoAhead(now)
                     if (blocked) {
                         wheels(-50, -50); delay(300); wheels(0, 0)
                         turnBy(if (vision.freeL >= vision.freeR) 50.0 else -50.0)
