@@ -142,6 +142,10 @@
       <button onclick="if(confirm('Robot is standing on the floor?')) raw('K')">Learn floor</button>
       <button onclick="raw('?')">Status</button>
     </div>
+    <div class="row" style="margin-top:8px">
+      <button onclick="if(confirm('Turn the edge guard OFF? Only do this on a dark floor (black marble) with no stairs or table edges nearby. It turns back on when the robot restarts.')) raw('G0')">Edge guard off (dark floor)</button>
+      <button onclick="raw('G1')">Edge guard on</button>
+    </div>
     <div class="sens">
       <div class="stat"><div class="k">Distance</div><div class="v" id="sDist">—</div></div>
       <div class="stat"><div class="k">Left edge</div><div class="v" id="sL">—</div></div>

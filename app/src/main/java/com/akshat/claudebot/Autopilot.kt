@@ -53,6 +53,11 @@ class Autopilot(
     @Volatile var mode = "off"
         private set
 
+    private companion object {
+        const val MAX_FWD = 75          // the sensor can't keep up above this
+        const val UNKNOWN_CM = 100      // what a "no echo" scan direction counts as
+    }
+
     // settings (persisted by BodyController)
     var flip = false            // swap left/right if the robot turns the wrong way
     var speed = 65              // cruise wheel speed %
@@ -72,6 +77,7 @@ class Autopilot(
 
     // ---- body senses (firmware v2.6: "T <ahead> <left> <right> <floorL><floorR>")
     @Volatile private var ahead = -1
+    @Volatile private var aheadAt = 0L                    // when the last "T" telemetry arrived
     @Volatile private var leftCm = -1
     @Volatile private var rightCm = -1
     @Volatile private var bump: String? = null           // "edge" / "obstacle" / "side L" / "side R"
@@ -108,7 +114,9 @@ class Autopilot(
         }
         mode = newMode
         target = null
-        drive("Q1")                                   // head sweep on while driving
+        // Head sweep only while roaming. Following steers by the camera, so the ultrasonic head stays
+        // pointed ahead, where the walls are (a sweeping head missed walls and made the robot shake).
+        drive(if (newMode == "roam") "Q1" else "Q0")
         camera.addConsumer("autopilot", if (newMode == "follow") 8 else 3) { bmp -> detect(bmp) }
         if (odoJob == null) odoJob = scope.launch { odometryLoop() }
         job = scope.launch { if (newMode == "follow") followLoop() else roamLoop() }
@@ -146,8 +154,11 @@ class Autopilot(
             line.startsWith("T ") -> {
                 val p = line.split(" ")
                 ahead = p.getOrNull(1)?.toIntOrNull() ?: -1
-                leftCm = p.getOrNull(2)?.toIntOrNull() ?: -1
-                rightCm = p.getOrNull(3)?.toIntOrNull() ?: -1
+                aheadAt = SystemClock.elapsedRealtime()
+                if (p.size >= 5) {                                // v2.6+: T <ahead> <left> <right> <floor>
+                    leftCm = p.getOrNull(2)?.toIntOrNull() ?: -1
+                    rightCm = p.getOrNull(3)?.toIntOrNull() ?: -1
+                } else { leftCm = -1; rightCm = -1 }             // older firmware: "T <ahead> <floor>" - no side readings
                 addHit(ahead, 0.0); addHit(leftCm, 45.0); addHit(rightCm, -45.0)
                 return true
             }
@@ -155,6 +166,10 @@ class Autopilot(
             mode == "off" -> return false
             line.startsWith("STOP") -> {
                 setCurrent(0, 0)
+                lastCmd = ""                                      // the robot stopped: the next command must really be sent
+                Regex("""obstacle (\d+)cm""").find(line)?.let { m ->
+                    ahead = m.groupValues[1].toInt(); aheadAt = SystemClock.elapsedRealtime()
+                }
                 bump = when {
                     "edge" in line -> "edge"
                     "side L" in line -> "side L"
@@ -293,7 +308,7 @@ class Autopilot(
                         wheels(-50, -50); delay(300)
                         val side = if ((target?.cx ?: 0.5f) >= 0.5f) 1 else -1
                         turnInPlace(side, 60); delay(350)
-                        wheels(speed, speed); delay(250)
+                        wheels(0, 0); delay(150)                              // no blind lunge forward: the loop re-checks first
                     }
                 }
             }
@@ -312,11 +327,12 @@ class Autopilot(
                     if (abs(err) > 0.28f) {
                         turnInPlace(lastSide, 60)
                     } else {
-                        val fwd = when {
-                            t.h < 0.35f -> speed + 20
-                            t.h < 0.6f -> speed + 5
+                        var fwd = when {
+                            t.h < 0.35f -> speed + 10
+                            t.h < 0.6f -> speed
                             else -> speed - 10
-                        }
+                        }.coerceAtMost(MAX_FWD)
+                        if (ahead in 2..80 || !aheadFresh(now)) fwd = min(fwd, speed - 15)   // something ahead, or no fresh reading
                         val turn = (err * 90).toInt() + sideAvoid()
                         wheels(fwd + turn, fwd - turn)
                     }
@@ -365,7 +381,7 @@ class Autopilot(
                 turnInPlace(if (b == "side L") 1 else -1, 55); delay(300)
                 continue
             }
-            val blocked = b != null || (ahead in 2..28)
+            val blocked = b != null || (aheadFresh(now) && ahead in 2..stopCm(speed))
             if (blocked) {
                 blocks.addLast(now)
                 while (blocks.isNotEmpty() && now - blocks.first() > 15_000) blocks.removeFirst()
@@ -396,7 +412,8 @@ class Autopilot(
                 if (h == "left" || h == "right" || h == "back") { hint = null; turnBy(if (h == "left") 60.0 else if (h == "right") -60.0 else 180.0) }
                 else hint = null
             }
-            val fwd = if (ahead in 2..60) speed - 15 else speed   // slow down when something is ahead
+            // slow down when something is ahead or the last reading is old (the head was looking sideways / BT lag)
+            val fwd = if (ahead in 2..80 || !aheadFresh(now)) speed - 20 else speed.coerceAtMost(MAX_FWD)
             val turn = sideAvoid()
             wheels(fwd + turn, fwd - turn)
             delay(130)
@@ -411,9 +428,11 @@ class Autopilot(
             val p = it.split(":")
             val a = p.getOrNull(0)?.toIntOrNull() ?: return@mapNotNull null
             val d = p.getOrNull(1)?.toIntOrNull() ?: return@mapNotNull null
-            (a - 90) to (if (d < 0) 300 else d)            // -1 = nothing within range = wide open
+            // -1 = no echo. That can mean "wide open", but just as often a wall seen at an angle or a soft sofa
+            // that swallowed the sound. Treat it as "probably open-ish": it loses to a real long reading.
+            (a - 90) to (if (d < 0) UNKNOWN_CM else d)
         } ?: emptyList()
-        dirs.forEach { (a, d) -> if (d < 300) addHit(d, a.toDouble()) }
+        dirs.forEach { (a, d) -> if (d != UNKNOWN_CM) addHit(d, a.toDouble()) }
         val open = dirs.filter { it.second > 45 }
         val pick = if (open.isNotEmpty()) open.maxBy { it.second + Random.nextInt(0, 25) } else null
         when {
@@ -479,6 +498,12 @@ class Autopilot(
 
     private fun turnInPlace(dir: Int, pct: Int) = wheels(dir * pct, -dir * pct)
 
+    /** The last distance reading is recent enough to trust. */
+    private fun aheadFresh(now: Long) = now - aheadAt < 500
+
+    /** Stop distance grows with speed: the reading is ~0.3-0.5 s old by the time we act on it. */
+    private fun stopCm(pct: Int) = 25 + pct / 3                  // 65% -> 46 cm, 45% -> 40 cm
+
     private var lastCmd = ""
     private var lastCmdAt = 0L
 
@@ -491,7 +516,8 @@ class Autopilot(
         }
         val fl = fix(l)
         val fr = fix(r)
-        val cmd = "W$fl,$fr"
+        val body = "W$fl,$fr"
+        val cmd = "$body*${checksum(body)}"                      // firmware v2.7 drops garbled commands
         val now = SystemClock.elapsedRealtime()
         if (cmd == lastCmd && now - lastCmdAt < 300) return
         if (fl != curL || fr != curR) setCurrent(fl, fr)
@@ -499,6 +525,8 @@ class Autopilot(
         lastCmdAt = now
         drive(cmd)
     }
+
+    private fun checksum(s: String): Int { var x = 0; for (c in s) x = x xor c.code; return x and 0xFF }
 
     fun status(): String = "$mode${if (mode != "off") " people=$peopleSeen ahead=$ahead L=$leftCm R=$rightCm" else ""}"
 
