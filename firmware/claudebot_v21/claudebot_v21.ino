@@ -68,7 +68,8 @@ bool lifted = false;
 bool driveMode = false;
 int wL = 0, wR = 0;
 unsigned long driveUntil = 0, lastTele = 0, lastDriveDist = 0;
-int lastDist = -1;
+int lastDist = -1, lastValidDist = -1;
+unsigned long lastValidAt = 0;
 unsigned long liftChangeAt = 0;
 
 void reply(const String &s) { Serial.println(s); bt.println(s); }
@@ -220,7 +221,12 @@ void updateDrive() {
   }
   if (now - lastDriveDist >= 70) {
     lastDriveDist = now;
-    lastDist = readDistance();
+    int d = readDistance();
+    // A wall approached at an angle often reflects the sound away -> "no echo" (-1). If we were
+    // already close to something a moment ago, treat a sudden -1 as "still blocked", not "clear".
+    if (d < 0 && lastValidDist >= 2 && lastValidDist < 40 && now - lastValidAt < 500) d = lastValidDist;
+    if (d >= 2) { lastValidDist = d; lastValidAt = now; }
+    lastDist = d;
     obstacleHits = (fwd && driveObstacle(lastDist)) ? obstacleHits + 1 : 0;
     if (obstacleHits >= 2) { obstacleHits = 0; endDrive("STOP obstacle " + String(lastDist) + "cm"); return; }
   }
