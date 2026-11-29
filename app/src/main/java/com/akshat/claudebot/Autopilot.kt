@@ -148,6 +148,7 @@ class Autopilot(
         // Head sweep only while roaming. Following steers by the camera, so the ultrasonic head stays
         // pointed ahead, where the walls are (a sweeping head missed walls and made the robot shake).
         drive(if (newMode == "roam" || newMode == "home") "Q1" else "Q0")
+        sweeping = newMode == "roam" || newMode == "home"; sweepChangedAt = SystemClock.elapsedRealtime()
         camera.addConsumer("autopilot", 10) { bmp ->
             val th = theta
             try { vision.process(bmp, th) } catch (_: Throwable) {}
@@ -236,6 +237,23 @@ class Autopilot(
     }
 
     // ------------------------------------------------------------------ position + map
+
+    // ---- where I've already been (30 cm cells) - roam prefers places it hasn't explored yet
+    private val visited = HashMap<Long, Int>()
+    private var lastCell = Long.MIN_VALUE
+    private fun cellKey(px: Double, py: Double): Long =
+        (Math.floorDiv(px.toLong(), 30L) shl 32) xor (Math.floorDiv(py.toLong(), 30L) and 0xffffffffL)
+    private fun markVisited() {
+        val k = cellKey(x, y)
+        if (k != lastCell) { lastCell = k; visited[k] = (visited[k] ?: 0) + 1 }
+    }
+    /** How explored the area is in this direction (0 = never been there). headingDeg is relative to where I face. */
+    private fun explored(headingDeg: Double): Int {
+        val a = theta + Math.toRadians(headingDeg)
+        var n = 0
+        for (r in intArrayOf(60, 120, 180, 240)) n += visited[cellKey(x + r * cos(a), y + r * sin(a))] ?: 0
+        return n
+    }
 
     private fun setCurrent(l: Int, r: Int) {
         integrate()
@@ -333,6 +351,8 @@ class Autopilot(
             integrate()
             val now = SystemClock.elapsedRealtime()
             learnTrimAndStall(now)
+            if (curL != 0 || curR != 0) markVisited()
+            if (mode == "roam" || mode == "home") updateSweep()
             if (now - lastMapSent > 1000 && (mode != "off" || hits.length() > 0)) {
                 lastMapSent = now
                 val o = JSONObject().put("x", x.toInt()).put("y", y.toInt())
@@ -494,6 +514,21 @@ class Autopilot(
         }
     }
 
+    // ---- head sweep only when it's useful: something within ~1 m, or the camera sees a cramped space.
+    // In open space the head looks straight ahead (calmer, and the forward reading is fresher).
+    private var sweeping = true
+    private var sweepChangedAt = 0L
+    private fun updateSweep() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - sweepChangedAt < 1500) return
+        val near = (ahead in 2..100) || (leftCm in 2..70) || (rightCm in 2..70) ||
+            (vision.fresh && minOf(vision.freeL, vision.freeC, vision.freeR) < 0.45f)
+        val clear = (ahead !in 2..160) && (leftCm !in 2..100) && (rightCm !in 2..100) &&
+            (!vision.fresh || minOf(vision.freeL, vision.freeC, vision.freeR) > 0.6f)
+        if (!sweeping && near) { sweeping = true; sweepChangedAt = now; drive("Q1") }
+        else if (sweeping && clear) { sweeping = false; sweepChangedAt = now; drive("Q0") }
+    }
+
     /** Steering correction from the side readings: push away from whichever side is close (+ = right). */
     private fun sideAvoid(): Int {
         // the robot is wide (wires stick out): start moving away from a side at 60 cm
@@ -543,8 +578,10 @@ class Autopilot(
             if (now > nextPause) {
                 wheels(0, 0)
                 onEvent("pause", "stopped for a look around")
-                delay(2500)
-                nextPause = SystemClock.elapsedRealtime() + Random.nextLong(25_000, 45_000)
+                delay(1500)
+                // if the way ahead is somewhere I've already been a lot, pick a fresher direction
+                if (explored(0.0) >= 3) chooseWayAndTurn()
+                nextPause = SystemClock.elapsedRealtime() + Random.nextLong(20_000, 35_000)
                 continue
             }
             val t = target
@@ -557,7 +594,7 @@ class Autopilot(
                 else hint = null
             }
             // slow down when something is ahead or the last reading is old (the head was looking sideways / BT lag)
-            var fwd = if (ahead in 2..80 || !aheadFresh(now)) speed - 20 else speed.coerceAtMost(MAX_FWD)
+            var fwd = if (ahead in 2..80 || !aheadFresh(now)) minOf(speed, 70) - 20 else minOf(speed, 70)   // roam caps at 70: calmer, fewer scrapes, less power dip
             if (vision.fresh && vision.freeC < 0.4f) fwd = min(fwd, speed - 20)
             val turn = sideAvoid() + visionSteer(35f)
             wheels(fwd + turn, fwd - turn)
@@ -739,7 +776,10 @@ class Autopilot(
         } ?: emptyList()
         dirs.forEach { (a, d) -> if (d != UNKNOWN_CM) addHit(d, a.toDouble()) }
         val open = dirs.filter { it.second > 45 }
-        val pick = if (open.isNotEmpty()) open.maxBy { it.second + Random.nextInt(0, 25) } else null
+        // explore with a purpose: prefer open directions that lead somewhere I haven't been yet
+        val pick = if (open.isNotEmpty()) open.maxBy { (a, d) ->
+            minOf(d, 250) - 35 * explored(a.toDouble()) + Random.nextInt(0, 15)
+        } else null
         when {
             pick == null -> turnBy(if (Random.nextBoolean()) 150.0 else -150.0)   // boxed in: turn around
             pick.first != 0 -> turnBy(pick.first * 1.1)
