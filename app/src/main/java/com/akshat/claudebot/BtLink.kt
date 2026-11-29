@@ -74,7 +74,7 @@ class BtLink(
                     onConnected(false)
                 }
             }
-            if (running) Thread.sleep(3000)
+            if (running) Thread.sleep(1000)          // reconnect fast: a power dip drops the link for ~1 s
         }
     }
 

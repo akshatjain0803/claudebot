@@ -203,7 +203,13 @@ class Autopilot(
                     leftCm = p.getOrNull(2)?.toIntOrNull() ?: -1
                     rightCm = p.getOrNull(3)?.toIntOrNull() ?: -1
                 } else { leftCm = -1; rightCm = -1 }             // older firmware: "T <ahead> <floor>" - no side readings
-                addHit(ahead, 0.0); addHit(leftCm, 45.0); addHit(rightCm, -45.0)
+                // the firmware repeats its latest side readings in every reply: only map NEW readings
+                if (ahead != lastRawA || curL != 0 || curR != 0) addHit(ahead, 0.0)
+                if (leftCm != lastRawL) addHit(leftCm, 45.0)
+                if (rightCm != lastRawR) addHit(rightCm, -45.0)
+                lastRawA = ahead; lastRawL = leftCm; lastRawR = rightCm
+                aheadLog.addLast(Pair(SystemClock.elapsedRealtime(), ahead))
+                while (aheadLog.size > 30) aheadLog.removeFirst()
                 return true
             }
             line.startsWith("SCAN") && scanWaiter != null -> { scanWaiter?.complete(line); return true }
@@ -265,10 +271,68 @@ class Autopilot(
         }
     }
 
+    // ---- straight-line trim: one wheel is a bit faster. Learned from the gyro while driving "straight".
+    var trim = 0f                                        // + = slow the left wheel / speed up the right
+    private var straightSince = 0L
+    private var straightDir = 0
+    private var trimTheta = 0.0
+    private var trimSavedAt = 0L
+    private var trimDirty = false
+    // ---- manual driving from the dashboard: hold the heading when going straight
+    private var holding = false
+    private var holdHeading = 0.0
+    // ---- stall detection (pushing against something the sensors missed)
+    private var lastRawA = -2; private var lastRawL = -2; private var lastRawR = -2
+    private val aheadLog = ArrayDeque<Pair<Long, Int>>()
+    private var fwdSince = 0L
+    private var fwdTheta = 0.0
+
+    private fun learnTrimAndStall(now: Long) {
+        if (straightDir != 0 && usingGyro && now - straightSince > 600) {
+            val rate = (theta - trimTheta) / 0.1                // rad/s over the last tick
+            if (abs(rate) < 1.0) {
+                trim = (trim - (rate * straightDir * 0.03).toFloat()).coerceIn(-0.3f, 0.3f)
+                trimDirty = true
+            }
+        }
+        trimTheta = theta
+        if (trimDirty && now - trimSavedAt > 5000) { trimSavedAt = now; trimDirty = false; onSetting("trim", trim) }
+
+        // pushing forward for 1.5 s but the distance ahead and the heading haven't changed -> stuck on something
+        if (curL > 0 && curR > 0) {
+            if (fwdSince == 0L) { fwdSince = now; fwdTheta = theta }
+            val old = aheadLog.firstOrNull { now - it.first in 1200..1800 }
+            val newest = aheadLog.lastOrNull()
+            if (now - fwdSince > 1500 && old != null && newest != null && now - newest.first < 400 &&
+                old.second in 2..150 && abs(newest.second - old.second) <= 2 && abs(Math.toDegrees(theta - fwdTheta)) < 4
+            ) {
+                fwdSince = 0L
+                aheadLog.clear()
+                if (mode == "off") { drive("W0,0"); setCurrent(0, 0); lastCmd = ""; onEvent("stuck", "wheels pushing but not moving - stopped") }
+                else bump = "obstacle"
+            }
+        } else fwdSince = 0L
+    }
+
+    /** Dashboard hold-to-drive: straight commands keep the heading with the gyro, all get the wheel trim. */
+    fun manualDrive(l: Int, r: Int) {
+        integrate()
+        if (l == r && abs(l) >= 30 && usingGyro) {
+            if (!holding) { holding = true; holdHeading = theta }
+            val err = Math.toDegrees(wrap(theta - holdHeading))      // + = drifted left
+            val turn = (err * 2).toInt().coerceIn(-20, 20)
+            wheels(l + turn, r - turn, straight = true)
+        } else {
+            holding = false
+            wheels(l, r)
+        }
+    }
+
     private suspend fun odometryLoop() {
         while (scope.isActive) {
             integrate()
             val now = SystemClock.elapsedRealtime()
+            learnTrimAndStall(now)
             if (now - lastMapSent > 1000 && (mode != "off" || hits.length() > 0)) {
                 lastMapSent = now
                 val o = JSONObject().put("x", x.toInt()).put("y", y.toInt())
@@ -431,10 +495,11 @@ class Autopilot(
 
     /** Steering correction from the side readings: push away from whichever side is close (+ = right). */
     private fun sideAvoid(): Int {
+        // the robot is wide (wires stick out): start moving away from a side at 60 cm
         var t = 0
-        if (leftCm in 2..45) t += (45 - leftCm) / 2
-        if (rightCm in 2..45) t -= (45 - rightCm) / 2
-        return t.coerceIn(-25, 25)
+        if (leftCm in 2..60) t += (60 - leftCm) * 2 / 3
+        if (rightCm in 2..60) t -= (60 - rightCm) * 2 / 3
+        return t.coerceIn(-35, 35)
     }
 
     // ------------------------------------------------------------------ roam
@@ -727,13 +792,21 @@ class Autopilot(
 
     /** Send wheel speeds; tiny values are bumped up so the motors actually turn.
      *  Unchanged commands are only repeated every 300 ms (keep-alive), to keep the serial line quiet. */
-    private fun wheels(l: Int, r: Int) {
+    private fun wheels(l: Int, r: Int, straight: Boolean = false) {
         fun fix(v: Int): Int {
             val c = (v.coerceIn(-100, 100) / 3) * 3
             return if (c != 0 && abs(c) < 35) 35 * (if (c > 0) 1 else -1) else c
         }
-        val fl = fix(l)
-        val fr = fix(r)
+        // remember when we mean to go straight (to learn the trim)
+        val dir = if ((l == r || straight) && abs(l) >= 40) (if (l > 0) 1 else -1) else 0
+        if (dir != straightDir) { straightDir = dir; straightSince = SystemClock.elapsedRealtime(); trimTheta = theta }
+        // apply the trim when both wheels go the same way (not on spins)
+        var lt = l; var rt = r
+        if (l != 0 && r != 0 && (l > 0) == (r > 0)) {
+            lt = (l * (1 - trim)).toInt(); rt = (r * (1 + trim)).toInt()
+        }
+        val fl = fix(lt)
+        val fr = fix(rt)
         val body = "W$fl,$fr"
         val cmd = "$body*${checksum(body)}"                      // firmware v2.7 drops garbled commands
         val now = SystemClock.elapsedRealtime()

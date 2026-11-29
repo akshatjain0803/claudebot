@@ -157,6 +157,16 @@
       <button onclick="if(confirm('Turn the edge guard OFF? Only do this on a dark floor (black marble) with no stairs or table edges nearby. It turns back on when the robot restarts.')) raw('G0')">Edge guard off (dark floor)</button>
       <button onclick="raw('G1')">Edge guard on</button>
     </div>
+    <div class="row" style="margin-top:8px">
+      <span class="hint" style="margin:0">IR sensors:</span>
+      <button onclick="raw('I0')" title="sensors point down at the floor and stop the robot at drops">⬇ floor edges</button>
+      <button onclick="if(confirm('Only after you turned both IR sensors to face forward-left / forward-right at the front corners. Then, with nothing near the corners, click Learn floor.')) raw('I1')" title="sensors point forward-out at the front corners">↖↗ corner bumpers</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <span class="hint" style="margin:0" title="If the wheels hum without moving at slow speed, raise this. If slow speeds are too fast, lower it.">Motor min power:</span>
+      <select onchange="raw('M'+this.value)" style="flex:0 0 auto"><option>95</option><option selected>115</option><option>135</option><option>155</option></select>
+      <span class="hint" style="margin:0" id="trimHint"></span>
+    </div>
     <div class="sens">
       <div class="stat"><div class="k">Distance</div><div class="v" id="sDist">—</div></div>
       <div class="stat"><div class="k">Left edge</div><div class="v" id="sL">—</div></div>
@@ -180,7 +190,7 @@
     <h2>House map <span class="hint" style="text-transform:none;letter-spacing:0" id="mapHint">— direction from the phone's gyroscope, distance from wheel timing</span></h2>
     <canvas id="map" width="900" height="420" style="width:100%;background:#0f1218;border:1px solid var(--line);border-radius:10px"></canvas>
     <div class="row" style="margin-top:8px">
-      <span class="hint" style="margin:0">● robot · <span style="color:#ffb454">■</span> obstacles · <span style="color:#6cb6ff">—</span> path driven · labels = places Claude named</span>
+      <span class="hint" style="margin:0">Seen from above. <span style="color:#5fd38d">●→</span> robot and the way it faces · <span style="color:#ffb454">■</span> something the distance sensor hit (brighter = seen more often) · <span style="color:#6cb6ff">—</span> where it drove · pink = named places · grid squares = 1 m</span>
       <button style="margin-left:auto" onclick="if(confirm('Clear the whole map?')) act({kind:'map_reset'})">Reset map</button>
     </div>
   </section>
@@ -368,6 +378,7 @@ async function poll(){
       $("sR").textContent = fl && fl[1]==="1" ? "floor ✓" : "EDGE ⚠";
     }
     $("mapHint").textContent = pi.gyro === false ? "— no gyroscope reading: direction estimated from wheel timing (drifts)" : "— direction from the phone's gyroscope, distance from wheel timing";
+    if (pi.trim != null) $("trimHint").textContent = "straight-line trim " + pi.trim + (Math.abs(+pi.trim) < 0.02 ? "" : (+pi.trim > 0 ? " (left wheel slowed)" : " (right wheel slowed)"));
     const att = s.attention || "normal";
     document.querySelectorAll("#attRow button").forEach(b => b.className = b.dataset.l === att ? "primary" : "");
     $("attHint").textContent = {

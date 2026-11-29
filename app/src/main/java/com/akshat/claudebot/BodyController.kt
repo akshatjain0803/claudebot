@@ -126,6 +126,7 @@ class BodyController(private val activity: ComponentActivity) {
             flip = prefs.getBoolean("follow_flip", false)
             cmPerSecPerPct = prefs.getFloat("cm_per_pct", 0.5f)
             degPerSecPerPct = prefs.getFloat("deg_per_pct", 2.1f)
+            trim = prefs.getFloat("trim", 0f)
             if (prefs.contains("home_x")) {
                 homeX = prefs.getFloat("home_x", 0f).toDouble(); homeY = prefs.getFloat("home_y", 0f).toDouble(); homeSet = true
             }
@@ -164,6 +165,15 @@ class BodyController(private val activity: ComponentActivity) {
             "face" -> { replyArrived(); setEmotion(m.optString("emotion", "neutral")) }
             "robot" -> {
                 val cmd = m.optString("cmd")
+                // dashboard hold-to-drive: goes through the autopilot for wheel trim, gyro straight-line hold and mapping
+                if (m.optString("id") == "hold" && cmd.startsWith("W")) {
+                    if (autopilot.mode != "off") autopilot.stop()
+                    val p = cmd.substringBefore('*').drop(1).split(",")
+                    val l = p.getOrNull(0)?.toIntOrNull() ?: 0
+                    val r = p.getOrNull(1)?.toIntOrNull() ?: 0
+                    if (l == 0 && r == 0) bt.send("W0,0") else autopilot.manualDrive(l, r)
+                    return
+                }
                 // Claude driving by hand takes over from follow / roam
                 if (autopilot.mode != "off" && cmd.isNotEmpty() && cmd[0].uppercaseChar() in "FBLRWS") autopilot.stop()
                 if (!bt.send(cmd)) {
@@ -444,6 +454,7 @@ class BodyController(private val activity: ComponentActivity) {
                 .put("mic", micOn)
                 .put("phone_battery", phoneBattery())
                 .put("ear_gate", earGate.toDouble())
+                .put("trim", if (::autopilot.isInitialized) "%.2f".format(autopilot.trim) else "0")
                 .put("gyro", if (::autopilot.isInitialized) autopilot.usingGyro else false)
                 .put("mode", if (::autopilot.isInitialized) autopilot.status() else "off")
                 .put("follow_flip", if (::autopilot.isInitialized) autopilot.flip else false)
