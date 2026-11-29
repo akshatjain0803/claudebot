@@ -113,7 +113,7 @@ class BodyController(private val activity: ComponentActivity) {
             onFace = { e -> if (!state.value.speaking) setEmotion(e) },
         ).apply {
             flip = prefs.getBoolean("follow_flip", false)
-            speed = prefs.getInt("follow_speed", 55)
+            speed = prefs.getInt("follow_speed", 65)
         }
 
         voice.listenEnabled = micOn
@@ -178,7 +178,7 @@ class BodyController(private val activity: ComponentActivity) {
             "mode" -> setMode(m.optString("mode", "off"))
             "follow_settings" -> {
                 if (m.has("flip")) { autopilot.flip = m.optBoolean("flip"); prefs.edit().putBoolean("follow_flip", autopilot.flip).apply() }
-                if (m.has("speed")) { autopilot.speed = m.optInt("speed", 55).coerceIn(35, 90); prefs.edit().putInt("follow_speed", autopilot.speed).apply() }
+                if (m.has("speed")) { autopilot.speed = m.optInt("speed", 65).coerceIn(35, 85); prefs.edit().putInt("follow_speed", autopilot.speed).apply() }
                 sendStatus()
             }
             "voice" -> {

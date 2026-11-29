@@ -1,5 +1,5 @@
 // =====================================================================
-//  ClaudeBot firmware v2.3  -  body, reflexes and senses
+//  ClaudeBot firmware v2.4  -  body, reflexes and senses
 //  Board: Arduino Uno + Roinco L293D motor shield + HC-05 + SG90 servo
 //
 //  Wiring:
@@ -16,6 +16,7 @@
 //    P probe: raw sensor readings  ->  "SENS irL=0 irR=0 floorL=1 floorR=1 dist=34"
 //    K learn floor: hold robot ON the floor, send K -> saves what "floor" looks like
 //    G1/G0 edge guard on/off
+//    Y<+-deg>  nudge the head's "straight ahead" position (saved), e.g. Y-5 / Y5
 //    W<l>,<r>  continuous drive, wheel speeds -100..100 (e.g. W60,40). Must be repeated at least every
 //              500 ms or the robot stops (used by follow / roam modes on the phone). Streams
 //              "T <dist> <floorL><floorR>" telemetry every 150 ms while driving. W0,0 = stop. (stops forward moves at a table edge / stairs)
@@ -39,7 +40,11 @@ const int IR_L = 13, IR_R = 10;
 int speedPct = 60;
 bool sensorOn = true;
 bool edgeGuard = true;
-const int STOP_CM = 15;
+const int STOP_CM = 15;          // timed moves
+const int DRIVE_STOP_CM = 22;    // continuous drive (follow / roam) goes faster, so stop earlier
+int headCenter = 90;             // servo angle that points the sensor straight ahead (saved in EEPROM)
+unsigned long headDetachAt = 0;
+const int EE_HEAD = 3;
 const unsigned long MAX_MOVE_MS = 3000;
 const unsigned long RAMP_MS = 150;
 
@@ -98,6 +103,19 @@ String edgeInfo(const String &e) {
   return e + " (irL=" + String(digitalRead(IR_L)) + " irR=" + String(digitalRead(IR_R)) + ")";
 }
 bool realObstacle(int d) { return d >= 2 && d < STOP_CM; }   // 0-1 cm = bogus echo
+bool driveObstacle(int d) { return d >= 2 && d < DRIVE_STOP_CM; }
+
+// The servo is only powered while it moves, then released: this stops the jitter that Bluetooth
+// traffic causes and saves power. angle 90 = straight ahead (corrected by headCenter).
+void lookTo(int angle) {
+  int a = constrain(angle + (headCenter - 90), 0, 180);
+  head.write(a);                                   // set the angle first, so attaching doesn't twitch
+  if (!head.attached()) head.attach(HEAD_PIN);
+  headDetachAt = millis() + 450;
+}
+void updateHead() {
+  if (headDetachAt && (long)(millis() - headDetachAt) >= 0) { head.detach(); headDetachAt = 0; }
+}
 String edgeSide() {
   bool l = !floorL(), r = !floorR();
   if (l && r) return "LR";
@@ -201,7 +219,7 @@ void updateDrive() {
   if (now - lastDriveDist >= 70) {
     lastDriveDist = now;
     lastDist = readDistance();
-    obstacleHits = (fwd && realObstacle(lastDist)) ? obstacleHits + 1 : 0;
+    obstacleHits = (fwd && driveObstacle(lastDist)) ? obstacleHits + 1 : 0;
     if (obstacleHits >= 2) { obstacleHits = 0; endDrive("STOP obstacle " + String(lastDist) + "cm"); return; }
   }
   setWheel(L_DIR, L_PWM, wL);
@@ -227,8 +245,8 @@ void doScan() {
   stopAll();
   const int angles[5] = {150, 120, 90, 60, 30};
   String out = "SCAN";
-  for (int i = 0; i < 5; i++) { head.write(angles[i]); delay(250); out += " " + String(angles[i]) + ":" + String(readDistance()); }
-  head.write(90);
+  for (int i = 0; i < 5; i++) { lookTo(angles[i]); delay(300); out += " " + String(angles[i]) + ":" + String(readDistance()); }
+  lookTo(90);
   reply(out);
 }
 
@@ -250,7 +268,13 @@ void handle(String c) {
     case 'S': endDrive(""); stopAll(); reply("OK S"); break;
     case 'W': startDrive(c.substring(1)); break;
     case 'V': speedPct = constrain(v, 20, 100); reply("OK V" + String(speedPct)); break;
-    case 'H': head.write(constrain(v, 0, 180)); reply("OK H" + String(constrain(v, 0, 180))); break;
+    case 'H': lookTo(constrain(v, 0, 180)); reply("OK H" + String(constrain(v, 0, 180))); break;
+    case 'Y':
+      headCenter = constrain(headCenter + v, 40, 140);
+      EEPROM.update(EE_HEAD, headCenter);
+      lookTo(90);
+      reply("OK Y center=" + String(headCenter));
+      break;
     case 'U': sensorOn = (v != 0); reply(String("OK U") + (sensorOn ? "1" : "0")); break;
     case 'G': edgeGuard = (v != 0); reply(String("OK G") + (edgeGuard ? "1" : "0")); break;
     case 'K': learnFloor(); break;
@@ -262,7 +286,7 @@ void handle(String c) {
             " dist=" + String(readDistance()));
       break;
     case '?':
-      reply(String("STATUS v2.3 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) +
+      reply(String("STATUS v2.4 moving=") + (moving ? "1" : "0") + " speed=" + String(speedPct) + " head=" + String(headCenter) +
             " dist=" + String(readDistance()) + " edge=" + (edgeSide().length() ? edgeSide() : "none") +
             " guard=" + (edgeGuard ? "1" : "0"));
       break;
@@ -285,11 +309,12 @@ void setup() {
   pinMode(IR_L, INPUT); pinMode(IR_R, INPUT);
   if (EEPROM.read(EE_MAGIC) == 0x21) { floorLevelL = EEPROM.read(EE_L) ? HIGH : LOW; floorLevelR = EEPROM.read(EE_R) ? HIGH : LOW; }
   stopAll();
-  head.attach(HEAD_PIN);
-  head.write(90);
+  int hc = EEPROM.read(EE_HEAD);
+  if (hc >= 40 && hc <= 140) headCenter = hc;
+  lookTo(90);
   Serial.begin(9600);
   bt.begin(9600);
-  reply("CLAUDEBOT v2.3 ready");
+  reply("CLAUDEBOT v2.4 ready");
 }
 
 void loop() {
@@ -297,5 +322,6 @@ void loop() {
   readStream(bt, btBuf);
   updateMotion();
   updateDrive();
+  updateHead();
   watchLift();
 }

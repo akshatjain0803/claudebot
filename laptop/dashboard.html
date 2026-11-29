@@ -104,7 +104,7 @@
     <div class="row" style="margin-top:8px">
       <label class="hint" style="margin:0"><input type="checkbox" id="flip" onchange="act({kind:'follow_settings',flip:this.checked})"> turns the wrong way? flip</label>
       <span class="hint" style="margin:0">speed</span>
-      <select id="fspeed" onchange="act({kind:'follow_settings',speed:+this.value})" style="flex:0 0 auto"><option>40</option><option>50</option><option selected>55</option><option>65</option><option>75</option></select>
+      <select id="fspeed" onchange="act({kind:'follow_settings',speed:+this.value})" style="flex:0 0 auto"><option>45</option><option>55</option><option selected>65</option><option>75</option><option>85</option></select>
     </div>
 
     <h2 style="margin-top:18px">Drive</h2>
@@ -119,6 +119,11 @@
       <span class="hint" style="margin:0">Speed</span>
       <select id="speed" onchange="raw('V'+this.value)" style="flex:0 0 auto"><option>40</option><option>50</option><option selected>60</option><option>75</option><option>90</option></select>
       <button onclick="raw('H150')">Head ◀</button><button onclick="raw('H90')">Head ●</button><button onclick="raw('H30')">Head ▶</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <span class="hint" style="margin:0">Head not straight? nudge "ahead":</span>
+      <button onclick="raw('Y-5')">◀ 5°</button><button onclick="raw('Y5')">5° ▶</button>
+      <button id="guardBtn" onclick="toggleGuard()">Edge guard: on</button>
     </div>
   </section>
 
@@ -205,7 +210,12 @@ function parseSens(line){
   $("sR").textContent = fr==null ? "—" : (fr==="1" ? "floor ✓" : "EDGE ⚠");
 }
 
-let lastFeed = "", micOn = true;
+let lastFeed = "", micOn = true, guardOn = true;
+async function toggleGuard(){
+  if (guardOn && !confirm("Turn the edge guard OFF? Only do this in rooms without stairs or tables to fall from.")) return;
+  const r = await raw(guardOn ? "G0" : "G1");
+  if (r && r.includes("OK G")) { guardOn = r.includes("G1"); $("guardBtn").textContent = "Edge guard: " + (guardOn ? "on" : "OFF"); $("guardBtn").className = guardOn ? "" : "stop"; }
+}
 async function toggleMic(){ const r = await act({kind:"mic", enabled: !micOn}); }
 function dot(id,on){ $(id).classList.toggle("on",!!on); }
 async function poll(){

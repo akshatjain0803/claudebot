@@ -614,7 +614,7 @@ async def stop_modes() -> str:
 
 @mcp.tool()
 async def follow_settings(flip: bool | None = None, speed: int | None = None) -> str:
-    """Tune follow/roam: flip=True if the robot turns AWAY from the person instead of toward them; speed 35-90 (default 55)."""
+    """Tune follow/roam: flip=True if the robot turns AWAY from the person instead of toward them; speed 35-85 (default 65)."""
     msg = {"type": "follow_settings"}
     if flip is not None:
         msg["flip"] = flip

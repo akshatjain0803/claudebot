@@ -41,7 +41,7 @@ class Autopilot(
 
     // settings (persisted by BodyController)
     var flip = false          // swap left/right if the robot turns the wrong way
-    var speed = 55            // cruise wheel speed %
+    var speed = 65            // cruise wheel speed %
 
     // ---- what the eyes see
     private data class Target(val cx: Float, val h: Float, val area: Float, val at: Long)
@@ -97,7 +97,7 @@ class Autopilot(
             mode == "off" -> return false
             line.startsWith("STOP edge") -> { bump = "edge"; return true }
             line.startsWith("STOP obstacle") -> { bump = "obstacle"; return true }
-            line.startsWith("DONE drive") || line.startsWith("OK") -> return true
+            line.startsWith("DONE drive") -> return true
         }
         return false
     }
@@ -163,6 +163,12 @@ class Autopilot(
                 if (b == "edge") {
                     onEvent("edge", "stopped at an edge while following")
                     drive("W-45,-45"); delay(400); drive("W0,0"); delay(600)
+                } else if (b == "obstacle" && (target?.h ?: 0f) < 0.6f) {
+                    // something is in the way and it isn't the person: back off and swing around it
+                    drive("W-50,-50"); delay(300)
+                    val side = if ((target?.cx ?: 0.5f) >= 0.5f) 1 else -1
+                    turnInPlace(side, 60); delay(350)
+                    wheels(speed, speed); delay(250)
                 }
             }
             val t = target?.takeIf { now - it.at < 700 }
@@ -179,15 +185,15 @@ class Autopilot(
                 } else {
                     if (nearTold && t.h < 0.7f) nearTold = false
                     if (abs(err) > 0.28f) {
-                        turnInPlace(lastSide, 50)
+                        turnInPlace(lastSide, 60)
                     } else {
                         // farther away -> faster; steer proportionally
                         val fwd = when {
-                            t.h < 0.35f -> speed + 10
-                            t.h < 0.6f -> speed
+                            t.h < 0.35f -> speed + 20          // far: hurry
+                            t.h < 0.6f -> speed + 5
                             else -> speed - 10
                         }
-                        val turn = (err * 70).toInt()
+                        val turn = (err * 90).toInt()
                         wheels(fwd + turn, fwd - turn)
                     }
                 }
@@ -221,7 +227,7 @@ class Autopilot(
         while (scope.isActive && mode == "roam") {
             val now = SystemClock.elapsedRealtime()
             val b = bump.also { bump = null }
-            val blocked = b != null || (dist in 2..30)
+            val blocked = b != null || (dist in 2..40)
             if (blocked) {
                 if (b == "edge") onEvent("edge", "found an edge while roaming - turned away")
                 drive("W-50,-50"); delay(if (b == "edge") 600 else 350)
