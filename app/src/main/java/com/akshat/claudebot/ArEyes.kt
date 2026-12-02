@@ -76,6 +76,7 @@ class ArEyes(
         const val HALF_W = 16.0              // half the robot's width incl. wires + a little margin (cm)
         const val MIN_H = 0.04               // m above the floor = obstacle (doormat edges / tile joints are lower)
         const val KEEP_FAR = 400.0           // forget cells further than this (cm)
+        const val SELF_F = 24.0              // the robot's own body reaches this far in front of the camera (cm)
     }
 
     private class Cell(var hits: Int, var seen: Long, var sent: Boolean = false)
@@ -90,6 +91,7 @@ class ArEyes(
     @Volatile private var latestAt = 0L
     @Volatile private var depthPreview: Bitmap? = null
     @Volatile private var upside = false
+    @Volatile private var selfClear = true      // first depth frame: start with a clean memory
 
     private fun set(s: String) { if (s != state) { state = s; onState(s) } }
 
@@ -270,16 +272,22 @@ class ArEyes(
         }
         if (floor.isNaN()) return floor
         val hNow = ((camY - floor) * 100).toInt()
-        if (camHeightCm > 0 && abs(hNow - camHeightCm) > 8) synchronized(grid) { grid.clear() }   // lifted / put down: old cells are wrong
+        if (camHeightCm > 0 && abs(hNow - camHeightCm) > 8) synchronized(grid) { grid.clear() }
+        if (selfClear) { selfClear = false; synchronized(grid) { grid.clear() } }   // lifted / put down: old cells are wrong
         camHeightCm = hNow
 
         // points standing up from the floor (and not higher than the robot) -> obstacle cells
         val top = camY + 0.10
         val hitNow = HashSet<Long>()
+        val cy0 = cos(yaw); val sy0 = sin(yaw)
         for (p in pts) {
             val hgt = p[1] - floor
             if (hgt < MIN_H || p[1] > top) continue
             val mx = p[0] * 100.0; val my = -p[2] * 100.0
+            // the robot's own front (ultrasonic head, IR boards, wires) sits right under the camera: not an obstacle
+            val f = (mx - camPx) * cy0 + (my - camPy) * sy0
+            val l = -(mx - camPx) * sy0 + (my - camPy) * cy0
+            if (f < SELF_F && abs(l) < HALF_W + 4) continue
             hitNow.add(key(Math.floorDiv(mx.toInt(), CELL.toInt()), Math.floorDiv(my.toInt(), CELL.toInt())))
         }
         val inv = pose.inverse()
