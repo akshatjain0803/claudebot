@@ -185,11 +185,21 @@ class BodyController(private val activity: ComponentActivity) {
     }
 
     private var eyesToldAt = 0L
+    private var arRetries = 0
     private fun onEyesState(st: String) {
-        if (st.startsWith("error") || st == "unsupported") {
-            send(JSONObject().put("type", "robot").put("line", "INFO AR eyes: $st - using the front camera"))
+        if (st == "unsupported") {
+            send(JSONObject().put("type", "robot").put("line", "INFO AR eyes: not supported on this phone - using the front camera"))
             if (eyesMode == "ar") useFrontCamera()
+        } else if (st.startsWith("error")) {
+            // camera taken away for a moment (screen off, another app...): try again a few times before giving up
+            arRetries++
+            send(JSONObject().put("type", "robot").put("line", "INFO AR eyes stopped ($st) - retry $arRetries/5"))
+            if (eyesMode == "ar") {
+                if (arRetries <= 5) scope.launch { delay(3000L * arRetries); if (eyesMode == "ar" && !eyes.running) startEyes() }
+                else useFrontCamera()
+            }
         } else if (st == "tracking" && System.currentTimeMillis() - eyesToldAt > 60_000) {
+            arRetries = 0
             eyesToldAt = System.currentTimeMillis()
             send(JSONObject().put("type", "robot").put("line", "INFO AR eyes tracking (depth ${if (eyes.depthSupported) "on" else "not supported"})"))
         }
@@ -199,7 +209,7 @@ class BodyController(private val activity: ComponentActivity) {
     /** Back from the Play Store "install Google Play Services for AR" screen. */
     fun onResume() {
         if (!started) return
-        if (eyesMode == "ar" && !eyes.running && (eyes.state == "installing" || eyes.state == "checking")) startEyes()
+        if (eyesMode == "ar" && !eyes.running) { arRetries = 0; startEyes() }   // back in front: AR eyes on again
     }
 
     fun setEyes(m: String) {
