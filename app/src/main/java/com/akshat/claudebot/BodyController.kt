@@ -93,6 +93,7 @@ class BodyController(private val activity: ComponentActivity) {
                 state.update { it.copy(bt = c) }
                 btSince = if (c) System.currentTimeMillis() else 0L
                 sendStatus()
+                if (c) scope.launch { kotlinx.coroutines.delay(1500); bt.send("?") }   // ask the robot how its IR sensors are set
             },
         )
         brain = BrainLink(
@@ -356,6 +357,10 @@ class BodyController(private val activity: ComponentActivity) {
 
     private fun onRobotLine(line: String) {
         // remember which way the IR sensors are mounted (dashboard: floor edges / corner bumpers)
+        // the robot's own status says which way the IR sensors are set - trust it over the saved pref
+        if (line.startsWith("STATUS") && ::autopilot.isInitialized && ("ir=bumper" in line || "ir=edge" in line)) {
+            autopilot.bumperMode = "ir=bumper" in line; prefs.edit().putBoolean("bumpers", autopilot.bumperMode).apply()
+        }
         if (line.startsWith("OK I") && ::autopilot.isInitialized) {
             autopilot.bumperMode = line.trim().endsWith("1"); prefs.edit().putBoolean("bumpers", autopilot.bumperMode).apply()
         }

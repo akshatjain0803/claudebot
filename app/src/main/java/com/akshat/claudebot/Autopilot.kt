@@ -208,6 +208,7 @@ class Autopilot(
                 // corner bumper mode: the floor flags become "this corner is clear" (1) / "something near" (0)
                 val f = p.lastOrNull() ?: ""
                 if (bumperMode && f.length == 2) { cornerL = f[0] == '0'; cornerR = f[1] == '0' } else { cornerL = false; cornerR = false }
+                if (cornerL || cornerR) cornerTicks++ else cornerTicks = 0
                 // the firmware repeats its latest side readings in every reply: only map NEW readings
                 if (ahead != lastRawA || curL != 0 || curR != 0) addHit(ahead, 0.0)
                 if (leftCm != lastRawL) addHit(leftCm, 45.0)
@@ -538,15 +539,16 @@ class Autopilot(
     @Volatile var bumperMode = false
     @Volatile private var cornerL = false
     @Volatile private var cornerR = false
+    @Volatile private var cornerTicks = 0       // telemetry replies in a row with a corner lit (filters one-off flickers)
 
     private fun sideAvoid(): Int {
         // the robot is wide (wires stick out): start moving away from a side at 60 cm
         var t = 0
-        if (cornerL) t += 30                    // corner bumper sees something: swing that corner away
-        if (cornerR) t -= 30
+        if (cornerL) t += 45                    // corner bumper sees something: swing that corner away hard
+        if (cornerR) t -= 45
         if (leftCm in 2..60) t += (60 - leftCm) * 2 / 3
         if (rightCm in 2..60) t -= (60 - rightCm) * 2 / 3
-        return t.coerceIn(-35, 35)
+        return t.coerceIn(-45, 45)
     }
 
     // ------------------------------------------------------------------ roam
@@ -567,10 +569,20 @@ class Autopilot(
                 turnInPlace(if (b == "side L") 1 else -1, 55); delay(300)
                 continue
             }
+            // corner bumper lit for 2+ replies in a row: a soft curve is too late (the sensor only sees a few cm),
+            // so back off a little and pivot away before carrying on - no scraping along walls / furniture
+            if (bumperMode && cornerTicks >= 2 && (cornerL xor cornerR)) {
+                val away = if (cornerL) 1 else -1                 // +1 = turn right (left corner is touching)
+                wheels(-45, -45); delay(250)
+                turnInPlace(away, 55); delay(350)
+                wheels(0, 0); delay(60)
+                cornerTicks = 0
+                continue
+            }
             // camera bumper: the middle of the view is blocked while a side is clearly open (wall corner, chair leg...)
             val visBlocked = vision.fresh && vision.freeC < 0.2f && maxOf(vision.freeL, vision.freeR) > 0.45f
             if (visBlocked) visHits++ else visHits = 0
-            val blocked = b != null || (aheadFresh(now) && ahead in 2..stopCm(speed)) || visHits >= 2 || nogoAhead(now)
+            val blocked = b != null || (bumperMode && cornerTicks >= 2 && cornerL && cornerR) || (aheadFresh(now) && ahead in 2..stopCm(speed)) || visHits >= 2 || nogoAhead(now)
             if (blocked) {
                 blocks.addLast(now)
                 while (blocks.isNotEmpty() && now - blocks.first() > 15_000) blocks.removeFirst()
@@ -584,6 +596,7 @@ class Autopilot(
                 chooseWayAndTurn()
                 ahead = -1
                 visHits = 0
+                cornerTicks = 0
                 continue
             }
             if (now > nextPause) {
