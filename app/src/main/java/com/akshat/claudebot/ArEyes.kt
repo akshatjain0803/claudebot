@@ -91,6 +91,7 @@ class ArEyes(
     @Volatile private var latestAt = 0L
     @Volatile private var depthPreview: Bitmap? = null
     @Volatile private var upside = false
+    @Volatile var blind = false; private set     // the view is filled by something too close to measure
     @Volatile private var selfClear = true      // first depth frame: start with a clean memory
 
     private fun set(s: String) { if (s != state) { state = s; onState(s) } }
@@ -246,6 +247,14 @@ class ArEyes(
 
         // floor fallback: the most common height of points below the camera (1 cm bins)
         var floor = floorIn
+        // blind spot: something right in front of the lens (< ~20 cm) gives NO depth at all. If the middle of the
+        // view is mostly empty, treat it as "very close" instead of "clear" (a door/cupboard filling the view).
+        var mid = 0; var midOk = 0
+        for (vv in h / 3 until h step 3) for (uu in w / 3 until 2 * w / 3 step 3) {
+            mid++
+            if ((buf.getShort(vv * row + uu * 2).toInt() and 0xffff) in 1..4000) midOk++
+        }
+        blind = mid > 0 && midOk < mid * 0.15
         val pts = ArrayList<FloatArray>(1200)
         val hist = IntArray(60)
         val v3 = FloatArray(3)
@@ -337,7 +346,7 @@ class ArEyes(
                 }
             }
         }
-        aheadCm = if (ahead == Double.MAX_VALUE) -1 else max(0.0, ahead).toInt()
+        aheadCm = if (blind) 10 else if (ahead == Double.MAX_VALUE) -1 else max(0.0, ahead).toInt()
         leftGapCm = if (lg == Double.MAX_VALUE) -1 else max(0.0, lg).toInt()
         rightGapCm = if (rg == Double.MAX_VALUE) -1 else max(0.0, rg).toInt()
     }
