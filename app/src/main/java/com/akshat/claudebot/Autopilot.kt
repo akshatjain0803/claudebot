@@ -205,6 +205,9 @@ class Autopilot(
                     leftCm = p.getOrNull(2)?.toIntOrNull() ?: -1
                     rightCm = p.getOrNull(3)?.toIntOrNull() ?: -1
                 } else { leftCm = -1; rightCm = -1 }             // older firmware: "T <ahead> <floor>" - no side readings
+                // corner bumper mode: the floor flags become "this corner is clear" (1) / "something near" (0)
+                val f = p.lastOrNull() ?: ""
+                if (bumperMode && f.length == 2) { cornerL = f[0] == '0'; cornerR = f[1] == '0' } else { cornerL = false; cornerR = false }
                 // the firmware repeats its latest side readings in every reply: only map NEW readings
                 if (ahead != lastRawA || curL != 0 || curR != 0) addHit(ahead, 0.0)
                 if (leftCm != lastRawL) addHit(leftCm, 45.0)
@@ -531,9 +534,16 @@ class Autopilot(
     }
 
     /** Steering correction from the side readings: push away from whichever side is close (+ = right). */
+    /** IR sensors turned forward-out at the front corners (dashboard "corner bumpers"). */
+    @Volatile var bumperMode = false
+    @Volatile private var cornerL = false
+    @Volatile private var cornerR = false
+
     private fun sideAvoid(): Int {
         // the robot is wide (wires stick out): start moving away from a side at 60 cm
         var t = 0
+        if (cornerL) t += 30                    // corner bumper sees something: swing that corner away
+        if (cornerR) t -= 30
         if (leftCm in 2..60) t += (60 - leftCm) * 2 / 3
         if (rightCm in 2..60) t -= (60 - rightCm) * 2 / 3
         return t.coerceIn(-35, 35)
@@ -596,6 +606,7 @@ class Autopilot(
             }
             // slow down when something is ahead or the last reading is old (the head was looking sideways / BT lag)
             var fwd = if (ahead in 2..80 || !aheadFresh(now)) minOf(speed, 70) - 20 else minOf(speed, 70)   // roam caps at 70: calmer, fewer scrapes, less power dip
+            if (cornerL || cornerR) fwd = minOf(fwd, 45)                 // something at a corner: slow down while steering away
             if (vision.fresh && vision.freeC < 0.4f) fwd = min(fwd, speed - 20)
             val turn = sideAvoid() + visionSteer(35f)
             wheels(fwd + turn, fwd - turn)

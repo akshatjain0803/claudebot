@@ -127,6 +127,7 @@ class BodyController(private val activity: ComponentActivity) {
             cmPerSecPerPct = prefs.getFloat("cm_per_pct", 0.5f)
             degPerSecPerPct = prefs.getFloat("deg_per_pct", 2.1f)
             trim = prefs.getFloat("trim", 0f)
+            bumperMode = prefs.getBoolean("bumpers", false)
             if (prefs.contains("home_x")) {
                 homeX = prefs.getFloat("home_x", 0f).toDouble(); homeY = prefs.getFloat("home_y", 0f).toDouble(); homeSet = true
             }
@@ -354,6 +355,10 @@ class BodyController(private val activity: ComponentActivity) {
     private var btSince = 0L
 
     private fun onRobotLine(line: String) {
+        // remember which way the IR sensors are mounted (dashboard: floor edges / corner bumpers)
+        if (line.startsWith("OK I") && ::autopilot.isInitialized) {
+            autopilot.bumperMode = line.trim().endsWith("1"); prefs.edit().putBoolean("bumpers", autopilot.bumperMode).apply()
+        }
         // The Arduino restarting on its own while connected = its power dipped (weak battery / power bank).
         if (line.startsWith("CLAUDEBOT v") && btSince > 0 && System.currentTimeMillis() - btSince > 5000) {
             send(JSONObject().put("type", "robot").put("line", "RESET power dipped - battery may be low"))
