@@ -94,6 +94,7 @@ class ArEyes(
     @Volatile private var upside = false
     @Volatile var blind = false; private set     // the view is filled by something too close to measure
     private var lastGoodMidAt = 0L
+    private var jumpFrames = 0
     @Volatile private var selfClear = true      // first depth frame: start with a clean memory
 
     private fun set(s: String) { if (s != state) { state = s; onState(s) } }
@@ -199,7 +200,7 @@ class ArEyes(
                                 it.centerPose.ty() < camY - 0.05f && it.centerPose.ty() > camY - 0.45f }
                             .maxByOrNull { it.extentX * it.extentZ }          // the floor is the biggest flat surface (not the lowest: shiny tiles fake lower ones)
                             ?.let { p -> val fy = p.centerPose.ty().toDouble()
-                                floorY = if (floorY.isNaN() || abs(fy - floorY) > 0.06) fy else floorY * 0.6 + fy * 0.4 }
+                                if (floorY.isNaN()) floorY = fy else if (abs(fy - floorY) < 0.04) floorY = floorY * 0.7 + fy * 0.3 }
                     }
                     // depth ~10 times a second
                     if (depthSupported && frameNo % 3 == 0) {
@@ -287,12 +288,17 @@ class ArEyes(
         val best = (6 until 45).maxByOrNull { hist[it] + (hist.getOrElse(it - 1) { 0 } + hist.getOrElse(it + 1) { 0 }) / 2 } ?: 0
         if (hist[best] > 15) {
             val hf = camY - best / 100.0
-            floor = if (floor.isNaN() || abs(floor - hf) > 0.06) hf else floor * 0.7 + hf * 0.3
+            // a big jump must repeat for a few frames (one odd frame - a reflection, a rug - doesn't move the floor)
+            floor = when {
+                floor.isNaN() -> hf
+                abs(floor - hf) <= 0.04 -> { jumpFrames = 0; floor * 0.8 + hf * 0.2 }
+                ++jumpFrames >= 4 -> { jumpFrames = 0; hf }
+                else -> floor
+            }
         }
         if (!floor.isNaN() && (camY - floor < 0.05 || camY - floor > 0.45)) floor = Double.NaN   // impossible for this robot: wait for a better look
         if (floor.isNaN()) return floor
         val hNow = ((camY - floor) * 100).toInt()
-        if (camHeightCm > 0 && abs(hNow - camHeightCm) > 8) synchronized(grid) { grid.clear() }
         if (selfClear) { selfClear = false; synchronized(grid) { grid.clear() } }   // lifted / put down: old cells are wrong
         camHeightCm = hNow
 
@@ -357,7 +363,7 @@ class ArEyes(
                 }
             }
         }
-        aheadCm = if (blind) 10 else if (ahead == Double.MAX_VALUE) -1 else max(0.0, ahead).toInt()
+        aheadCm = if (ahead == Double.MAX_VALUE) -1 else max(0.0, ahead).toInt()
         leftGapCm = if (lg == Double.MAX_VALUE) -1 else max(0.0, lg).toInt()
         rightGapCm = if (rg == Double.MAX_VALUE) -1 else max(0.0, rg).toInt()
     }

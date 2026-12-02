@@ -95,6 +95,13 @@ class Autopilot(
     private var arC = 1.0; private var arS = 0.0; private var arTx = 0.0; private var arTy = 0.0; private var arDth = 0.0
     private fun arToMap(ax: Double, ay: Double) = Pair(arC * ax - arS * ay + arTx, arS * ax + arC * ay + arTy)
     private fun eyesFresh(): Boolean = eyes?.depthFresh == true
+    /** Depth distance ahead. A blank view counts as "very close" only if the ultrasonic doesn't clearly see open space
+     *  (glossy tiles / white walls also give blank depth). */
+    private fun depthAhead(now: Long): Int {
+        val e = eyes ?: return -1
+        if (e.blind && !(aheadFresh(now) && ahead > 50)) return 10
+        return e.aheadCm
+    }
     private var frameNo = 0
     @Volatile private var target: Target? = null
     @Volatile var peopleSeen = 0
@@ -619,7 +626,7 @@ class Autopilot(
             // camera bumper: the middle of the view is blocked while a side is clearly open (wall corner, chair leg...)
             val visBlocked = vision.fresh && vision.freeC < 0.2f && maxOf(vision.freeL, vision.freeR) > 0.45f
             if (visBlocked) visHits++ else visHits = 0
-            val blocked = b != null || (bumperMode && cornerTicks >= 2 && cornerL && cornerR) || (aheadFresh(now) && ahead in 2..stopCm(speed)) || (eyesFresh() && eyes!!.aheadCm in 0..(stopCm(speed) - 8)) || visHits >= 2 || nogoAhead(now)
+            val blocked = b != null || (bumperMode && cornerTicks >= 2 && cornerL && cornerR) || (aheadFresh(now) && ahead in 2..stopCm(speed)) || (eyesFresh() && depthAhead(now) in 0..(stopCm(speed) - 8)) || visHits >= 2 || nogoAhead(now)
             if (blocked) {
                 blocks.addLast(now)
                 while (blocks.isNotEmpty() && now - blocks.first() > 15_000) blocks.removeFirst()
@@ -657,7 +664,7 @@ class Autopilot(
             // slow down when something is ahead or the last reading is old (the head was looking sideways / BT lag)
             var fwd = if (ahead in 2..80 || !aheadFresh(now)) minOf(speed, 70) - 20 else minOf(speed, 70)   // roam caps at 70: calmer, fewer scrapes, less power dip
             if (cornerL || cornerR) fwd = minOf(fwd, 45)                 // something at a corner: slow down while steering away
-            if (eyesFresh() && eyes!!.aheadCm in 0..90) fwd = minOf(fwd, minOf(speed, 70) - 20)   // depth sees something in my path
+            if (eyesFresh() && depthAhead(now) in 0..90) fwd = minOf(fwd, minOf(speed, 70) - 20)   // depth sees something in my path
             if (vision.fresh && vision.freeC < 0.4f) fwd = min(fwd, speed - 20)
             val turn = sideAvoid() + visionSteer(35f)
             wheels(fwd + turn, fwd - turn)
