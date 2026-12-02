@@ -73,6 +73,7 @@ class ArEyes(
 
     private companion object {
         const val CELL = 5.0                 // cm
+        const val CAM_LEFT = 6.0             // the phone lies landscape: its camera sits ~6 cm left of the robot's centre line
         const val HALF_W = 16.0              // half the robot's width incl. wires + a little margin (cm)
         const val MIN_H = 0.04               // m above the floor = obstacle (doormat edges / tile joints are lower)
         const val KEEP_FAR = 400.0           // forget cells further than this (cm)
@@ -305,7 +306,7 @@ class ArEyes(
             val mx = p[0] * 100.0; val my = -p[2] * 100.0
             // the robot's own front (ultrasonic head, IR boards, wires) sits right under the camera: not an obstacle
             val f = (mx - camPx) * cy0 + (my - camPy) * sy0
-            val l = -(mx - camPx) * sy0 + (my - camPy) * cy0
+            val l = -(mx - camPx) * sy0 + (my - camPy) * cy0 + CAM_LEFT
             if (f < SELF_F && abs(l) < HALF_W + 4) continue
             hitNow.add(key(Math.floorDiv(mx.toInt(), CELL.toInt()), Math.floorDiv(my.toInt(), CELL.toInt())))
         }
@@ -349,7 +350,7 @@ class ArEyes(
             for ((k, cell) in grid) {
                 if (cell.hits < 2) continue
                 val dx = (kx(k) + 0.5) * CELL - px; val dy = (ky(k) + 0.5) * CELL - py
-                val f = dx * c + dy * s; val l = -dx * s + dy * c
+                val f = dx * c + dy * s; val l = -dx * s + dy * c + CAM_LEFT
                 if (abs(l) < HALF_W && f > -5 && f < ahead) ahead = f
                 if (f in -28.0..12.0) {                         // beside the body (camera sits near the front)
                     if (l > 0) lg = min(lg, l - HALF_W) else rg = min(rg, -l - HALF_W)
@@ -370,7 +371,7 @@ class ArEyes(
             for ((k, cell) in grid) {
                 if (cell.hits < 2) continue
                 val dx = (kx(k) + 0.5) * CELL - px; val dy = (ky(k) + 0.5) * CELL - py
-                val f = dx * c + dy * s; val l = -dx * s + dy * c
+                val f = dx * c + dy * s; val l = -dx * s + dy * c + CAM_LEFT
                 if (f > 0 && f < maxCm && abs(l) < HALF_W && f < best) best = f
             }
         }
