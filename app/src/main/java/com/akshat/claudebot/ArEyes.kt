@@ -196,7 +196,8 @@ class ArEyes(
                             .filter { it.trackingState == TrackingState.TRACKING && it.subsumedBy == null &&
                                 it.type == Plane.Type.HORIZONTAL_UPWARD_FACING && it.centerPose.ty() < camY - 0.04f }
                             .minByOrNull { it.centerPose.ty() }
-                            ?.let { p -> val fy = p.centerPose.ty().toDouble(); floorY = if (floorY.isNaN()) fy else floorY * 0.6 + fy * 0.4 }
+                            ?.let { p -> val fy = p.centerPose.ty().toDouble()
+                                if (!floorY.isNaN() && abs(fy - floorY) < 0.04) floorY = floorY * 0.6 + fy * 0.4 }
                     }
                     // depth ~10 times a second
                     if (depthSupported && frameNo % 3 == 0) {
@@ -279,10 +280,14 @@ class ArEyes(
             }
             v += 2
         }
-        if (floor.isNaN() || floor > camY - 0.03) {
-            val best = hist.indices.maxByOrNull { hist[it] } ?: 0
-            if (hist[best] > 30) floor = camY - best / 100.0
+        // the floor is the most common level below the camera (it fills the lower half of the view).
+        // Re-checked on EVERY depth frame, so ARCore's slow up/down drift can't walk the floor estimate away.
+        val best = (6 until 45).maxByOrNull { hist[it] + (hist.getOrElse(it - 1) { 0 } + hist.getOrElse(it + 1) { 0 }) / 2 } ?: 0
+        if (hist[best] > 40) {
+            val hf = camY - best / 100.0
+            floor = if (floor.isNaN() || abs(floor - hf) > 0.06) hf else floor * 0.7 + hf * 0.3
         }
+        if (!floor.isNaN() && (camY - floor < 0.05 || camY - floor > 0.45)) floor = Double.NaN   // impossible for this robot: wait for a better look
         if (floor.isNaN()) return floor
         val hNow = ((camY - floor) * 100).toInt()
         if (camHeightCm > 0 && abs(hNow - camHeightCm) > 8) synchronized(grid) { grid.clear() }
