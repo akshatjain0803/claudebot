@@ -269,7 +269,9 @@ class ArEyes(
             if (hist[best] > 30) floor = camY - best / 100.0
         }
         if (floor.isNaN()) return floor
-        camHeightCm = ((camY - floor) * 100).toInt()
+        val hNow = ((camY - floor) * 100).toInt()
+        if (camHeightCm > 0 && abs(hNow - camHeightCm) > 8) synchronized(grid) { grid.clear() }   // lifted / put down: old cells are wrong
+        camHeightCm = hNow
 
         // points standing up from the floor (and not higher than the robot) -> obstacle cells
         val top = camY + 0.10
@@ -292,7 +294,7 @@ class ArEyes(
                 val (k, c) = it.next()
                 val cx = (kx(k) + 0.5) * CELL; val cy = (ky(k) + 0.5) * CELL
                 val dist = hypot(cx - camPx, cy - camPy)
-                if (dist > KEEP_FAR) { it.remove(); continue }
+                if (dist > KEEP_FAR || now - c.seen > 15_000) { it.remove(); continue }   // not seen again for 15 s: forget
                 if (k in hitNow) continue
                 v3[0] = (cx / 100).toFloat(); v3[1] = (floor + 0.08).toFloat(); v3[2] = (-cy / 100).toFloat()
                 val cp = inv.transformPoint(v3)

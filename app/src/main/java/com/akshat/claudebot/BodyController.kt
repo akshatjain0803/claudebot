@@ -107,11 +107,7 @@ class BodyController(private val activity: ComponentActivity) {
             onConnected = { c ->
                 state.update { it.copy(wifi = c) }
                 if (c) {
-                    send(JSONObject().put("type", "hello").put("version", BuildConfig.VERSION_CODE)
-                .put("eyes", if (::eyes.isInitialized) (if (autopilot.eyes != null) "ar" else "front") else "front")
-                .put("ar_state", if (::eyes.isInitialized) eyes.state else "off")
-                .put("depth", if (::eyes.isInitialized && eyes.depthFresh) "${eyes.aheadCm}/${eyes.leftGapCm}/${eyes.rightGapCm}" else "")
-                .put("cam_height", if (::eyes.isInitialized) eyes.camHeightCm else -1))
+                    send(JSONObject().put("type", "hello").put("version", BuildConfig.VERSION_CODE))
                     sendStatus()
                 }
             },
@@ -537,6 +533,10 @@ class BodyController(private val activity: ComponentActivity) {
                 .put("mode", if (::autopilot.isInitialized) autopilot.status() else "off")
                 .put("follow_flip", if (::autopilot.isInitialized) autopilot.flip else false)
                 .put("version", BuildConfig.VERSION_CODE)
+                .put("eyes", if (::eyes.isInitialized && ::autopilot.isInitialized && autopilot.eyes != null) "ar" else "front")
+                .put("ar_state", if (::eyes.isInitialized) eyes.state else "off")
+                .put("depth", if (::eyes.isInitialized && eyes.depthFresh) "${eyes.aheadCm}/${eyes.leftGapCm}/${eyes.rightGapCm}" else "")
+                .put("cam_height", if (::eyes.isInitialized) eyes.camHeightCm else -1)
         )
     }
 
