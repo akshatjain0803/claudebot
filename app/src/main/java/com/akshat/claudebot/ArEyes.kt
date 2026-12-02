@@ -92,6 +92,7 @@ class ArEyes(
     @Volatile private var depthPreview: Bitmap? = null
     @Volatile private var upside = false
     @Volatile var blind = false; private set     // the view is filled by something too close to measure
+    private var lastGoodMidAt = 0L
     @Volatile private var selfClear = true      // first depth frame: start with a clean memory
 
     private fun set(s: String) { if (s != state) { state = s; onState(s) } }
@@ -254,7 +255,10 @@ class ArEyes(
             mid++
             if ((buf.getShort(vv * row + uu * 2).toInt() and 0xffff) in 1..4000) midOk++
         }
-        blind = mid > 0 && midOk < mid * 0.15
+        // only when the view WENT blank (depth was fine a moment ago): right after start-up ARCore has no depth yet
+        val blankNow = mid > 0 && midOk < mid * 0.15
+        if (!blankNow) lastGoodMidAt = now
+        blind = blankNow && lastGoodMidAt > 0 && now - lastGoodMidAt < 6000
         val pts = ArrayList<FloatArray>(1200)
         val hist = IntArray(60)
         val v3 = FloatArray(3)

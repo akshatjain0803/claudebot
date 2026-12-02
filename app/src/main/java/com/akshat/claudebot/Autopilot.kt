@@ -336,7 +336,7 @@ class Autopilot(
 
     private fun learnTrimAndStall(now: Long) {
         if (straightDir != 0 && usingGyro && now - straightSince > 600) {
-            val rate = (theta - trimTheta) / 0.1                // rad/s over the last tick
+            val rate = wrap(theta - trimTheta) / 0.1                // rad/s over the last tick
             if (abs(rate) < 1.0) {
                 trim = (trim - (rate * straightDir * 0.03).toFloat()).coerceIn(-0.3f, 0.3f)
                 trimDirty = true
@@ -351,7 +351,7 @@ class Autopilot(
             val old = aheadLog.firstOrNull { now - it.first in 1200..1800 }
             val newest = aheadLog.lastOrNull()
             if (now - fwdSince > 1500 && old != null && newest != null && now - newest.first < 400 &&
-                old.second in 2..150 && abs(newest.second - old.second) <= 2 && abs(Math.toDegrees(theta - fwdTheta)) < 4
+                old.second in 2..150 && abs(newest.second - old.second) <= 2 && abs(Math.toDegrees(wrap(theta - fwdTheta))) < 4
             ) {
                 fwdSince = 0L
                 aheadLog.clear()
@@ -752,7 +752,7 @@ class Autopilot(
                     // ---- should be close: spin slowly looking for the QR
                     if (now >= phaseUntil) { turning = !turning; phaseUntil = now + if (turning) 350 else 700 }
                     if (turning) turnInPlace(1, 50) else wheels(0, 0)
-                    searchTurns += abs(theta - lastTheta)
+                    searchTurns += abs(wrap(theta - lastTheta))
                     if (searchTurns > 4 * Math.PI || now - started > 120_000) {
                         wheels(0, 0)
                         finish("error", "couldn't find my home marker")
@@ -872,9 +872,9 @@ class Autopilot(
             val until = SystemClock.elapsedRealtime() + 4000
             while (SystemClock.elapsedRealtime() < until && mode != "off") {
                 integrate()
-                val left = Math.toDegrees(target - theta)
+                val left = Math.toDegrees(wrap(target - theta))
                 if (abs(left) < 6) break
-                turnInPlace(dirFor(left), if (abs(left) < 25) 42 else 58)   // slow down near the target
+                turnInPlace(dirFor(left), if (abs(left) < 25) 42 else if (eyes?.tracking == true) 50 else 58)   // slow down near the target (AR loses track on fast spins)
                 delay(40)
             }
         } else {

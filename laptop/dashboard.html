@@ -368,6 +368,7 @@ async function poll(){
       if (pi0.eyes && document.activeElement !== $("eyesSel")) $("eyesSel").value = pi0.eyes;
       let t = pi0.eyes === "ar" ? (pi0.ar_state || "—") : (pi0.eyes ? "front camera" : "—");
       if (pi0.depth) { const d = pi0.depth.split("/").map(v => +v < 0 ? "clear" : v + "cm"); t += ` · ahead ${d[0]} · L ${d[1]} · R ${d[2]}`; }
+      if (pi0.eyes === "ar" && pi0.cam_height > 0) t += ` · cam ${pi0.cam_height}cm`;
       $("sEyes").textContent = t; }
     $("sLat").textContent = s.latency_avg==null ? "—" : s.latency_avg.toFixed(1)+" s";
     const up = s.uptime_s, v = s.phone_info && s.phone_info.version;
