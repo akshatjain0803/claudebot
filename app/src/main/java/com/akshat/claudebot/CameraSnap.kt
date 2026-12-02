@@ -32,7 +32,44 @@ class CameraSnap(private val activity: ComponentActivity) {
     val live: Boolean get() = consumers.containsKey("live")
 
     fun startLive(fps: Int = 4, maxSide: Int = 480, onFrame: (String) -> Unit) =
-        addConsumer("live", fps) { bmp -> onFrame(encodeBitmap(bmp, 0, maxSide, 55)) }
+        addConsumer("live", fps) { bmp ->
+            val shown = liveOverlay?.let { f -> try { f(bmp) } catch (_: Throwable) { bmp } } ?: bmp
+            onFrame(encodeBitmap(shown, 0, maxSide, 55))
+        }
+
+    /** Drawn over live-view frames only (AR eyes: depth map + distances). */
+    @Volatile var liveOverlay: ((Bitmap) -> Bitmap)? = null
+
+    // ---- frames from somewhere else (ARCore owns the rear camera; CameraX is not used then)
+    @Volatile var external: (() -> Bitmap?)? = null
+    private val feedExec = Executors.newSingleThreadExecutor()
+    @Volatile private var feeding = false
+
+    /** Does any consumer want a frame now? (the AR thread only converts a picture when someone needs it) */
+    fun wantsFrame(): Boolean {
+        if (feeding) return false
+        val now = SystemClock.elapsedRealtime()
+        return consumers.values.any { now - it.last >= it.gapMs }
+    }
+
+    /** Hand a frame to the consumers that are due - on our own thread, so the AR loop never waits for a detector. */
+    fun feed(bmp: Bitmap) {
+        if (feeding) return
+        val now = SystemClock.elapsedRealtime()
+        val due = consumers.values.filter { now - it.last >= it.gapMs }
+        if (due.isEmpty()) return
+        due.forEach { it.last = now }
+        feeding = true
+        feedExec.execute {
+            try { for (c in due) try { c.fn(bmp) } catch (_: Exception) {} } finally { feeding = false }
+        }
+    }
+
+    /** Let go of the camera (AR eyes are taking it). */
+    fun unbind() {
+        try { ProcessCameraProvider.getInstance(activity).get().unbindAll() } catch (_: Exception) {}
+        capture = null; analysis = null
+    }
 
     fun stopLive() = removeConsumer("live")
 
@@ -47,6 +84,7 @@ class CameraSnap(private val activity: ComponentActivity) {
     }
 
     private fun ensureAnalyzer() {
+        if (external != null) return
         val a = analysis ?: return
         a.setAnalyzer(liveExec) { img ->
             try {
@@ -72,6 +110,7 @@ class CameraSnap(private val activity: ComponentActivity) {
     }
 
     fun bind() {
+        external = null
         val future = ProcessCameraProvider.getInstance(activity)
         future.addListener({
             try {
@@ -103,6 +142,11 @@ class CameraSnap(private val activity: ComponentActivity) {
 
     /** Calls back with (base64 jpeg, error). */
     fun take(maxSide: Int = 640, callback: (String?, String?) -> Unit) {
+        external?.let { src ->
+            val b = src() ?: return callback(null, "camera warming up")
+            thread { try { callback(encodeBitmap(b, 0, maxSide, 70), null) } catch (e: Exception) { callback(null, e.message ?: "encode failed") } }
+            return
+        }
         val ic = capture ?: return callback(null, "camera not ready")
         ic.takePicture(ContextCompat.getMainExecutor(activity), object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {

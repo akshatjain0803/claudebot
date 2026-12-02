@@ -511,6 +511,10 @@ async def dashboard_action(a: dict) -> str:
             if k in a:
                 msg[k] = a[k]
         return "ok" if await hub.to_phone(msg) else "phone not connected"
+    if kind == "eyes":                       # AR rear camera (depth + position) or the old front camera
+        m = "front" if a.get("mode") == "front" else "ar"
+        ok = await hub.to_phone({"type": "eyes", "mode": m})
+        return f"eyes: {m}" if ok else "phone not connected"
     if kind == "mic":
         ok = await hub.to_phone({"type": "mic", "enabled": bool(a.get("enabled", True))})
         return ("mic " + ("on" if a.get("enabled", True) else "off")) if ok else "phone not connected"

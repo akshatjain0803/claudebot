@@ -78,4 +78,6 @@ dependencies {
     implementation("com.google.mediapipe:tasks-vision:0.10.14")
     // home marker (QR code) detection, model bundled in the app
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
+    // AR eyes: rear camera position tracking + depth (Google Play Services for AR)
+    implementation("com.google.ar:core:1.45.0")
 }

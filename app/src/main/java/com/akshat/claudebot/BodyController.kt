@@ -56,6 +56,11 @@ class BodyController(private val activity: ComponentActivity) {
     private lateinit var discovery: Discovery
     private lateinit var autopilot: Autopilot
     private lateinit var heading: Heading
+    private lateinit var eyes: ArEyes
+    /** "ar" = rear camera + ARCore depth/position (no face camera), "front" = the old selfie camera. */
+    private var eyesMode: String
+        get() = prefs.getString("eyes", "ar") ?: "ar"
+        set(v) = prefs.edit().putString("eyes", v).apply()
     private var lastTeleSent = 0L
 
     // tickle: taps within a short window
@@ -102,12 +107,17 @@ class BodyController(private val activity: ComponentActivity) {
             onConnected = { c ->
                 state.update { it.copy(wifi = c) }
                 if (c) {
-                    send(JSONObject().put("type", "hello").put("version", BuildConfig.VERSION_CODE))
+                    send(JSONObject().put("type", "hello").put("version", BuildConfig.VERSION_CODE)
+                .put("eyes", if (::eyes.isInitialized) (if (autopilot.eyes != null) "ar" else "front") else "front")
+                .put("ar_state", if (::eyes.isInitialized) eyes.state else "off")
+                .put("depth", if (::eyes.isInitialized && eyes.depthFresh) "${eyes.aheadCm}/${eyes.leftGapCm}/${eyes.rightGapCm}" else "")
+                .put("cam_height", if (::eyes.isInitialized) eyes.camHeightCm else -1))
                     sendStatus()
                 }
             },
         )
         camera = CameraSnap(activity)
+        eyes = ArEyes(activity, camera) { st -> activity.runOnUiThread { onEyesState(st) } }
         discovery = Discovery(activity) { url -> onBrainFound(url) }
         heading = Heading(activity).also { it.start() }
         autopilot = Autopilot(
@@ -140,7 +150,7 @@ class BodyController(private val activity: ComponentActivity) {
         voice.init()
         bt.start()
         brain.start()
-        camera.bind()
+        startEyes()
         discovery.start()
 
         scope.launch { instinctLoop() }
@@ -150,6 +160,53 @@ class BodyController(private val activity: ComponentActivity) {
                 delay(6 * 60 * 60 * 1000L)
             }
         }
+    }
+
+    // ---------------- eyes: AR rear camera (depth + position) or the old front camera ----------------
+
+    private fun startEyes() {
+        autopilot.eyes = null
+        if (eyesMode == "ar") {
+            camera.unbind()
+            camera.external = { eyes.snapshot() }
+            camera.liveOverlay = { b -> eyes.overlay(b) }
+            autopilot.flip = false                          // rear camera: not a mirror image
+            if (eyes.start()) autopilot.eyes = eyes
+            else if (eyes.state == "unsupported" || eyes.state.startsWith("error")) useFrontCamera()
+            else if (eyes.state == "checking") scope.launch { delay(2000); if (eyesMode == "ar" && !eyes.running) startEyes() }
+        } else useFrontCamera()
+    }
+
+    private fun useFrontCamera() {
+        eyes.stop()
+        autopilot.eyes = null
+        camera.liveOverlay = null
+        camera.bind()
+    }
+
+    private var eyesToldAt = 0L
+    private fun onEyesState(st: String) {
+        if (st.startsWith("error") || st == "unsupported") {
+            send(JSONObject().put("type", "robot").put("line", "INFO AR eyes: $st - using the front camera"))
+            if (eyesMode == "ar") useFrontCamera()
+        } else if (st == "tracking" && System.currentTimeMillis() - eyesToldAt > 60_000) {
+            eyesToldAt = System.currentTimeMillis()
+            send(JSONObject().put("type", "robot").put("line", "INFO AR eyes tracking (depth ${if (eyes.depthSupported) "on" else "not supported"})"))
+        }
+        sendStatus()
+    }
+
+    /** Back from the Play Store "install Google Play Services for AR" screen. */
+    fun onResume() {
+        if (!started) return
+        if (eyesMode == "ar" && !eyes.running && (eyes.state == "installing" || eyes.state == "checking")) startEyes()
+    }
+
+    fun setEyes(m: String) {
+        val want = if (m == "front") "front" else "ar"
+        eyesMode = want
+        if (want == "ar") startEyes() else useFrontCamera()
+        sendStatus()
     }
 
     // ---------------- messages from the brain (laptop / Claude) ----------------
@@ -235,6 +292,7 @@ class BodyController(private val activity: ComponentActivity) {
             }
             "chirp" -> voice.chirp(m.optString("kind", "ack"))
             "ping" -> send(JSONObject().put("type", "pong"))
+            "eyes" -> setEyes(m.optString("mode", "ar"))
             "status" -> sendStatus()
         }
     }
@@ -418,7 +476,7 @@ class BodyController(private val activity: ComponentActivity) {
         while (true) {
             delay(5000)
             statusTick++
-            if (statusTick % 12 == 0) sendStatus()          // every minute: battery etc. for the dashboard
+            if (statusTick % 12 == 0 || (::eyes.isInitialized && eyes.running)) sendStatus()   // battery etc.; AR depth every 5 s
             val idle = System.currentTimeMillis() - lastEventAt
             val s = state.value
             if (idle > 120_000 && s.emotion != "sleepy" && !s.speaking) {
@@ -504,6 +562,7 @@ class BodyController(private val activity: ComponentActivity) {
     fun shutdown() {
         if (!started) return
         autopilot.shutdown()
+        eyes.stop()
         heading.stop()
         voice.shutdown()
         discovery.stop()

@@ -87,7 +87,14 @@ class Autopilot(
     /** bearing = direction to the person in map/gyro terms (radians, CCW+), so we can still steer to them
      *  while turning or when a few frames miss them. */
     private data class Target(val cx: Float, val h: Float, val at: Long, val bearing: Double)
-    private val HFOV = Math.toRadians(68.0)                 // front camera horizontal field of view (landscape)
+    private val HFOV: Double get() = eyes?.takeIf { it.running }?.hfovRad ?: Math.toRadians(68.0)   // camera horizontal field of view
+
+    /** AR eyes (rear camera + ARCore): real position and depth. Null / not tracking = old ways (gyro + wheels). */
+    @Volatile var eyes: ArEyes? = null
+    private var arAligned = false
+    private var arC = 1.0; private var arS = 0.0; private var arTx = 0.0; private var arTy = 0.0; private var arDth = 0.0
+    private fun arToMap(ax: Double, ay: Double) = Pair(arC * ax - arS * ay + arTx, arS * ax + arC * ay + arTy)
+    private fun eyesFresh(): Boolean = eyes?.depthFresh == true
     private var frameNo = 0
     @Volatile private var target: Target? = null
     @Volatile var peopleSeen = 0
@@ -184,12 +191,15 @@ class Autopilot(
     /** Continue from where the laptop's saved map says we are (after an app restart). */
     fun restorePose(px: Double, py: Double, thetaDeg: Double) {
         x = px; y = py; theta = Math.toRadians(thetaDeg)
+        arAligned = false
         yawSet = false                                         // re-anchor the gyro at the next reading
     }
 
     fun resetMap() {
         x = 0.0; y = 0.0; theta = 0.0
         yawSet = false
+        arAligned = false
+        eyes?.clearMemory()
         synchronized(hits) { while (hits.length() > 0) hits.remove(0) }
         history.clear()
     }
@@ -274,6 +284,20 @@ class Autopilot(
         val now = SystemClock.elapsedRealtime()
         val dt = (now - lastIntegrate) / 1000.0
         lastIntegrate = now
+        val e = eyes
+        if (e != null && e.tracking && now - e.poseAt < 500) {
+            // the camera knows where we are: use it (aligned once to the map we already have)
+            if (!arAligned) {
+                arDth = theta - e.yaw; arC = cos(arDth); arS = sin(arDth)
+                arTx = x - (arC * e.px - arS * e.py); arTy = y - (arS * e.px + arC * e.py)
+                arAligned = true
+            }
+            val (mx, my) = arToMap(e.px, e.py)
+            x = mx; y = my; theta = wrap(e.yaw + arDth)
+            yawSet = false                                     // when AR drops out, the gyro re-anchors here
+            return
+        }
+        arAligned = false
         if (usingGyro) {
             if (!yawSet) { yaw0 = heading.yaw - theta; yawSet = true }
             theta = heading.yaw - yaw0                         // real heading from the gyroscope
@@ -358,10 +382,18 @@ class Autopilot(
             learnTrimAndStall(now)
             if (curL != 0 || curR != 0) markVisited()
             if (mode == "roam" || mode == "home") updateSweep()
-            if (now - lastMapSent > 1000 && (mode != "off" || hits.length() > 0)) {
+            if (now - lastMapSent > 1000 && (mode != "off" || hits.length() > 0 || eyes?.tracking == true)) {
                 lastMapSent = now
+                val e = eyes
+                if (e != null && arAligned) synchronized(hits) {
+                    for ((ax, ay) in e.takeNewCells()) {
+                        if (hits.length() >= 600) break
+                        val (mx, my) = arToMap(ax, ay)
+                        hits.put(JSONArray().put(mx.toInt()).put(my.toInt()))
+                    }
+                }
                 val o = JSONObject().put("x", x.toInt()).put("y", y.toInt())
-                    .put("theta", Math.toDegrees(theta).toInt()).put("mode", mode).put("gyro", usingGyro)
+                    .put("theta", Math.toDegrees(theta).toInt()).put("mode", mode).put("gyro", usingGyro).put("ar", arAligned)
                 synchronized(hits) {
                     o.put("hits", JSONArray(hits.toString()))
                     while (hits.length() > 0) hits.remove(0)
@@ -546,6 +578,11 @@ class Autopilot(
         var t = 0
         if (cornerL) t += 45                    // corner bumper sees something: swing that corner away hard
         if (cornerR) t -= 45
+        if (eyesFresh()) {                       // depth memory: walls beside the body, even out of view
+            val e = eyes!!
+            if (e.leftGapCm in 0..25) t += (25 - e.leftGapCm) * 2
+            if (e.rightGapCm in 0..25) t -= (25 - e.rightGapCm) * 2
+        }
         if (leftCm in 2..60) t += (60 - leftCm) * 2 / 3
         if (rightCm in 2..60) t -= (60 - rightCm) * 2 / 3
         return t.coerceIn(-45, 45)
@@ -582,7 +619,7 @@ class Autopilot(
             // camera bumper: the middle of the view is blocked while a side is clearly open (wall corner, chair leg...)
             val visBlocked = vision.fresh && vision.freeC < 0.2f && maxOf(vision.freeL, vision.freeR) > 0.45f
             if (visBlocked) visHits++ else visHits = 0
-            val blocked = b != null || (bumperMode && cornerTicks >= 2 && cornerL && cornerR) || (aheadFresh(now) && ahead in 2..stopCm(speed)) || visHits >= 2 || nogoAhead(now)
+            val blocked = b != null || (bumperMode && cornerTicks >= 2 && cornerL && cornerR) || (aheadFresh(now) && ahead in 2..stopCm(speed)) || (eyesFresh() && eyes!!.aheadCm in 0..(stopCm(speed) - 8)) || visHits >= 2 || nogoAhead(now)
             if (blocked) {
                 blocks.addLast(now)
                 while (blocks.isNotEmpty() && now - blocks.first() > 15_000) blocks.removeFirst()
@@ -620,6 +657,7 @@ class Autopilot(
             // slow down when something is ahead or the last reading is old (the head was looking sideways / BT lag)
             var fwd = if (ahead in 2..80 || !aheadFresh(now)) minOf(speed, 70) - 20 else minOf(speed, 70)   // roam caps at 70: calmer, fewer scrapes, less power dip
             if (cornerL || cornerR) fwd = minOf(fwd, 45)                 // something at a corner: slow down while steering away
+            if (eyesFresh() && eyes!!.aheadCm in 0..90) fwd = minOf(fwd, minOf(speed, 70) - 20)   // depth sees something in my path
             if (vision.fresh && vision.freeC < 0.4f) fwd = min(fwd, speed - 20)
             val turn = sideAvoid() + visionSteer(35f)
             wheels(fwd + turn, fwd - turn)
@@ -797,7 +835,10 @@ class Autopilot(
             val d = p.getOrNull(1)?.toIntOrNull() ?: return@mapNotNull null
             // -1 = no echo. That can mean "wide open", but just as often a wall seen at an angle or a soft sofa
             // that swallowed the sound. Treat it as "probably open-ish": it loses to a real long reading.
-            (a - 90) to (if (d < 0) UNKNOWN_CM else d)
+            var dd = if (d < 0) UNKNOWN_CM else d
+            // depth memory knows this direction better than one sound ping (glossy / angled walls, chair legs)
+            if (eyesFresh()) { val c = eyes!!.clearance((a - 90).toDouble()); if (c >= 0) dd = minOf(dd, c) }
+            (a - 90) to dd
         } ?: emptyList()
         dirs.forEach { (a, d) -> if (d != UNKNOWN_CM) addHit(d, a.toDouble()) }
         val open = dirs.filter { it.second > 45 }
@@ -908,7 +949,8 @@ class Autopilot(
     private fun checksum(s: String): Int { var x = 0; for (c in s) x = x xor c.code; return x and 0xFF }
 
     fun status(): String = "$mode${if (mode != "off") " people=$peopleSeen ahead=$ahead L=$leftCm R=$rightCm" +
-        (if (vision.fresh) " floor=%.1f/%.1f/%.1f".format(vision.freeL, vision.freeC, vision.freeR) else "") else ""}"
+        (if (vision.fresh) " floor=%.1f/%.1f/%.1f".format(vision.freeL, vision.freeC, vision.freeR) else "") +
+        (if (eyesFresh()) " depth=${eyes!!.aheadCm}/${eyes!!.leftGapCm}/${eyes!!.rightGapCm}" else "") else ""}"
 
     fun shutdown() {
         stop(silent = true)

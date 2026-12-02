@@ -75,6 +75,7 @@
       <div class="stat"><div class="k">Phone (face · voice)</div><div class="v"><span class="dot" id="dPhone"></span><span id="sPhone">—</span></div></div>
       <div class="stat"><div class="k">Body (Bluetooth)</div><div class="v"><span class="dot" id="dBt"></span><span id="sBt">—</span></div></div>
       <div class="stat"><div class="k">Ears <select id="earSel" title="Which voices count as talking to the robot" onchange="act({kind:'ear_gate',db:+this.value})" style="padding:1px 4px;font-size:11px;flex:0 0 auto"><option value="0">everyone</option><option value="3">normal</option><option value="6">close only</option></select> <button id="micBtn" style="padding:1px 8px;font-size:11px;margin-left:6px" onclick="toggleMic()">mute</button></div><div class="v" id="sEars">—</div></div>
+      <div class="stat"><div class="k">Eyes <select id="eyesSel" title="Rear camera with depth (AR) or the front face camera" onchange="act({kind:'eyes',mode:this.value})" style="padding:1px 4px;font-size:11px;flex:0 0 auto"><option value="ar">AR depth (rear)</option><option value="front">front camera</option></select></div><div class="v" id="sEyes">—</div></div>
       <div class="stat"><div class="k">Avg reply time</div><div class="v" id="sLat">—</div></div>
       <div class="stat"><div class="k">App · uptime · phone 🔋</div><div class="v" id="sApp">—</div></div>
     </div>
@@ -363,6 +364,11 @@ async function poll(){
     if (s.phone_info && s.phone_info.ear_gate != null && document.activeElement !== $("earSel")) {
       const g = s.phone_info.ear_gate; $("earSel").value = g <= 1 ? "0" : (g >= 5 ? "6" : "3");
     }
+    { const pi0 = s.phone_info || {};
+      if (pi0.eyes && document.activeElement !== $("eyesSel")) $("eyesSel").value = pi0.eyes;
+      let t = pi0.eyes === "ar" ? (pi0.ar_state || "—") : (pi0.eyes ? "front camera" : "—");
+      if (pi0.depth) { const d = pi0.depth.split("/").map(v => +v < 0 ? "clear" : v + "cm"); t += ` · ahead ${d[0]} · L ${d[1]} · R ${d[2]}`; }
+      $("sEyes").textContent = t; }
     $("sLat").textContent = s.latency_avg==null ? "—" : s.latency_avg.toFixed(1)+" s";
     const up = s.uptime_s, v = s.phone_info && s.phone_info.version;
     const pb = s.phone_info && s.phone_info.phone_battery;

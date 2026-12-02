@@ -76,6 +76,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::body.isInitialized) body.onResume()
+    }
+
     override fun onDestroy() {
         body.shutdown()
         super.onDestroy()
