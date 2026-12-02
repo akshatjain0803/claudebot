@@ -194,10 +194,11 @@ class ArEyes(
                         val camY = pose.ty()
                         s.getAllTrackables(Plane::class.java)
                             .filter { it.trackingState == TrackingState.TRACKING && it.subsumedBy == null &&
-                                it.type == Plane.Type.HORIZONTAL_UPWARD_FACING && it.centerPose.ty() < camY - 0.04f }
-                            .minByOrNull { it.centerPose.ty() }
+                                it.type == Plane.Type.HORIZONTAL_UPWARD_FACING &&
+                                it.centerPose.ty() < camY - 0.05f && it.centerPose.ty() > camY - 0.45f }
+                            .maxByOrNull { it.extentX * it.extentZ }          // the floor is the biggest flat surface (not the lowest: shiny tiles fake lower ones)
                             ?.let { p -> val fy = p.centerPose.ty().toDouble()
-                                if (!floorY.isNaN() && abs(fy - floorY) < 0.04) floorY = floorY * 0.6 + fy * 0.4 }
+                                floorY = if (floorY.isNaN() || abs(fy - floorY) > 0.06) fy else floorY * 0.6 + fy * 0.4 }
                     }
                     // depth ~10 times a second
                     if (depthSupported && frameNo % 3 == 0) {
@@ -283,7 +284,7 @@ class ArEyes(
         // the floor is the most common level below the camera (it fills the lower half of the view).
         // Re-checked on EVERY depth frame, so ARCore's slow up/down drift can't walk the floor estimate away.
         val best = (6 until 45).maxByOrNull { hist[it] + (hist.getOrElse(it - 1) { 0 } + hist.getOrElse(it + 1) { 0 }) / 2 } ?: 0
-        if (hist[best] > 40) {
+        if (hist[best] > 15) {
             val hf = camY - best / 100.0
             floor = if (floor.isNaN() || abs(floor - hf) > 0.06) hf else floor * 0.7 + hf * 0.3
         }
